@@ -1,0 +1,29 @@
+{
+  "name": "keji-note",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "dexie": "4.4.7",
+    "dompurify": "3.5.0",
+    "jszip": "3.10.2",
+    "marked": "18.3.0",
+    "mediabunny": "1.66.5",
+    "ts-fsrs": "6.0.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@wxt-dev/module-svelte": "2.0.5",
+    "fake-indexeddb": "^6.2.8",
+    "svelte": "5.59.2",
+    "svelte-check": "4.4.4",
+    "typescript": "5.9.3",
+    "vitest": "^5.1.2",
+    "wxt": "0.21.5"
+  }
+}

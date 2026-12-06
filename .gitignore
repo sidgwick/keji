@@ -1,0 +1,5 @@
+node_modules/
+.wxt/
+.output/
+*.log
+codex-session-01a222e7-9fa6-7100-981d-66ad10352281.md
