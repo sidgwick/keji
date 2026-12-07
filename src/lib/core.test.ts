@@ -11,6 +11,7 @@ import { asrText, cleanAsrText, dedupeTranscriptOverlap, sentences, transcribe }
 import { cleanTabTitle, getEpisode } from "./bilibili";
 import type { Episode, Job, Note, Transcript } from "./types";
 import { chat, cleanPreviewBody, parseAnnotations, preprocessMarkdown, serializeAnnotations, transcriptChunks } from "./model";
+import { layoutMarginCards, locateAnchor, openAnnoCount, readNoteAnnos } from "./annotations";
 import { missingEpisodes } from "./batch";
 
 const makeNote = (id: string, markdown = "正文", revision = 1, ep = "e"): Note =>
@@ -244,4 +245,13 @@ it("Markdown 预处理、FSRS 首轮上限与学习日边界、以及回忆关�
   expect([nextDay.dueAt.getHours(), nextDay.dueAt.getDate() >= 8]).toEqual([4, true]);
   expect(recallFeedback("把内存初始化，并设置RAM", "初始化内存，也就是 RAM")).toMatchObject({ matched: ["RAM", "初始化内存"], missed: [] });
   expect(recallFeedback("先配置RAM", "初始化内存，也就是 RAM")).toMatchObject({ matched: ["RAM"], missed: ["初始化内存"] });
+});
+
+it("飞书批注锚点定位、防重叠排版与旧版兼容", () => {
+  const legacy = readNoteAnnos({ note: "- [ ] [01:30] 疑点\n- [x] 已懂" });
+  expect(legacy.map((a) => [a.resolved, a.time, a.comments[0]?.text])).toEqual([[false, 90, "疑点"], [true, undefined, "已懂"]]);
+  expect([openAnnoCount({ note: "- [ ] [01:30] 疑点\n- [x] 已懂" }), openAnnoCount({ annotations: legacy })]).toEqual([1, 1]);
+  const text = "第一句目标词在前面，第二句目标词在后面。";
+  expect(locateAnchor(text, { quote: "目标词", prefix: "第二句", suffix: "在后面" })).toEqual([13, 16]);
+  expect(layoutMarginCards([{ id: "b", anchorTop: 120, height: 60 }, { id: "a", anchorTop: 100, height: 80 }, { id: "c", height: 50 }])).toEqual({ a: 100, b: 190, c: 260 });
 });

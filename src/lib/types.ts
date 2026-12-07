@@ -15,10 +15,16 @@ export type Transcript = {
   language?: string; estimated?: boolean; segments: Segment[];
   revision: number; createdAt: number; updatedAt: number;
 };
+export type AnnoComment = { id: string; text: string; createdAt: number };
+export type NoteAnnotation = {
+  id: string; quote?: string; prefix?: string; suffix?: string;
+  time?: number; resolved: boolean; createdAt: number; comments: AnnoComment[];
+};
 export type Note = {
   id: string; episodeId: string; kind: NoteKind;
   title: string; markdown: string; customPrompt?: string;
-  mark?: "star" | "digest" | "mastered"; sectionMarks?: Record<string, "ok" | "doubt">; note?: string;
+  mark?: "star" | "digest" | "mastered"; sectionMarks?: Record<string, "ok" | "doubt">;
+  note?: string; annotations?: NoteAnnotation[];
   transcriptId?: string; sourceRevision?: number; model?: string;
   state: JobState; revision: number; updatedAt: number; deleted?: boolean;
 };

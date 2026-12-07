@@ -89,6 +89,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer;
 .main > main { flex: 1; padding: 14px 24px 24px; min-width: 0; background: var(--surface); }
 .page-wrap { width: min(960px, 100%); margin-inline: auto; }
 .episode-wrap { width: min(1160px, 100%); margin-inline: auto; }
+.episode-wrap.is-editing { width: min(1440px, 100%); }
 .library-wrap { width: min(1160px, 100%); margin-inline: auto; }
 .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
@@ -263,20 +264,33 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.42); }
 }
 .sec-mark[data-sec="ok"] { opacity: 1; background: var(--success-soft); color: var(--success); font-weight: 600; }
 .sec-mark[data-sec="doubt"] { opacity: 1; background: var(--warn-soft); color: var(--warn); font-weight: 600; }
-.anno-list { display: grid; gap: 6px; max-height: 280px; overflow-y: auto; margin-bottom: 8px; }
-.anno-row { display: flex; align-items: flex-start; gap: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); font-size: 13px; }
-.anno-row.is-done { opacity: 0.65; }
-.anno-row.is-done .anno-text { text-decoration: line-through; }
-.anno-row input[type="checkbox"] { flex: none; margin-top: 3px; accent-color: var(--accent); }
-.anno-text { flex: 1; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
-.anno-row .icon-btn { min-width: 22px; min-height: 22px; padding: 0; font-size: 15px; }
-.anno-add input { flex: 1; min-width: 0; }
+.feishu-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
+.feishu-head .seg-tabs button { padding: 0 8px; font-size: 12px; }
+.feishu-track { position: relative; display: grid; gap: 8px; }
+.feishu-track.is-floating { display: block; }
+.feishu-track.is-floating .anno-card { position: absolute; left: 0; right: 0; transition: top 0.16s ease, border-color 0.14s, box-shadow 0.14s; }
+.anno-card { display: grid; gap: 8px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: 8px; font-size: 13px; cursor: pointer; }
+.anno-card:hover, .anno-card.is-hover { border-color: var(--accent-border); border-left-color: var(--accent); }
+.anno-card.is-active { border-color: var(--accent); border-left-color: var(--accent); box-shadow: var(--shadow); z-index: 2; }
+.anno-card.is-resolved { opacity: 0.72; }
+.anno-card-head { display: flex; align-items: center; gap: 6px; }
+.anno-card-head .spacer { margin-left: auto; }
+.anno-card-head .icon-btn { min-width: 24px; min-height: 24px; padding: 0; }
+.anno-detached { padding: 1px 6px; border-radius: 4px; background: var(--warn-soft); color: var(--warn); font-size: 11px; font-weight: 500; }
+.anno-quote { margin: 0; padding: 3px 8px; border-left: 2px solid var(--warn-border); color: var(--text-muted); font-size: 12px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.anno-thread { display: grid; gap: 6px; }
+.anno-comment p { margin: 0; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+.anno-comment-meta { display: flex; align-items: center; justify-content: space-between; margin-top: 2px; font-size: 11.5px; }
+.anno-reply-form { display: flex; align-items: center; gap: 6px; }
+.anno-reply-form input { flex: 1; min-height: var(--h-sm); padding: 4px 8px; font-size: 12.5px; }
 .rail-cues { max-height: 240px; min-height: 0; border: 1px solid var(--border); border-radius: 6px; overflow: auto; }
 .toc-menu .menu-panel { min-width: 256px; }
 .toc-menu .toc-row > button:first-child { padding: 5px 8px; }
 @media (min-width: 1200px) {
-  .episode-split.with-rail { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 24px; align-items: start; }
+  .episode-split.with-rail { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 24px; align-items: start; }
   .side-rail { position: sticky; top: 66px; margin: 0; max-height: calc(100vh - 86px); display: flex; flex-direction: column; }
+  .side-rail.is-feishu { position: static; max-height: none; padding: 0; background: transparent; border: 0; overflow: visible; }
+  .side-rail.is-feishu .rail-head-sticky { position: sticky; top: 58px; z-index: 6; background: var(--surface); padding: 6px 0 4px; }
   .rail-cues { flex: 1; max-height: calc(100vh - 210px); }
   .toc-menu { display: none; }
 }
@@ -286,6 +300,13 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.42); }
 .checklist { display: grid; gap: 6px; margin: 10px 0 14px; padding: 10px 12px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border); font-size: 13px; }
 .check-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .markdown { min-height: 46vh; font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 13.5px; }
+.md-editor { height: calc(100vh - 210px); min-height: 540px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }
+.shell.sidepanel .md-editor { height: calc(100vh - 196px); min-height: 360px; }
+.preview mark.anno-mark { background: color-mix(in srgb, #f5b301 26%, transparent); color: inherit; border-bottom: 2px solid #d99b00; border-radius: 2px; padding: 1px 0; cursor: pointer; }
+.preview mark.anno-mark.is-hover, .preview mark.anno-mark.is-active, .preview mark.anno-mark.is-draft { background: color-mix(in srgb, #f5b301 44%, transparent); border-bottom-color: var(--accent); }
+.preview mark.anno-mark.is-resolved { background: transparent; border-bottom: 1.5px dashed var(--border-strong); }
+.preview mark.anno-mark.is-pulse { animation: annoPulse 1.2s ease; }
+@keyframes annoPulse { 0%, 100% { box-shadow: none; } 35% { box-shadow: 0 0 0 4px var(--accent-soft); } }
 
 .preview { max-width: min(740px, 100%); font-size: 15px; line-height: 1.75; overflow-wrap: anywhere; }
 .preview h1 { font-size: 21px; margin: 18px 0 10px; } .preview h2 { font-size: 18px; margin: 22px 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }

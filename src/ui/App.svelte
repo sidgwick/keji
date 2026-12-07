@@ -11,10 +11,13 @@
   import type { StreamTargetChunk } from "mediabunny";
   import { episodeOfPage, missingEpisodes } from "../lib/batch";
   import "katex/dist/katex.min.css";
-  import { chat, parseAnnotations, preprocessMarkdown, serializeAnnotations, type AnnoItem } from "../lib/model";
+  import { chat, parseAnnotations, preprocessMarkdown } from "../lib/model";
+  import { applyHighlights, captureAnchor, readNoteAnnos } from "../lib/annotations";
   import { transcribe } from "../lib/asr";
   import { capture, importSnapshot, validateSnapshot } from "../lib/backup";
   import { authorization, syncWebdav } from "../lib/sync";
+  import MarkdownEditor from "./MarkdownEditor.svelte";
+  import AnnoRail from "./AnnoRail.svelte";
   import Study from "./Study.svelte";
   import Assistant from "./Assistant.svelte";
   import Library from "./Library.svelte";
@@ -23,7 +26,7 @@
   import { BILIBILI_MATCHES, cleanTabTitle, getEpisode, getPlatformTranscript, isBilibiliVideoUrl } from "../lib/bilibili";
   import { defaultSettings, getSettings, saveSettings } from "../lib/settings";
   import { clock, exportSubtitle, formatInlineTranscript, langName, parseClock, parseSubtitle, parseInlineTranscript, validateCues } from "../lib/subtitles";
-  import type { Episode, Job, Note, NoteKind, Quiz, Review, Segment, Settings, StudyCard, Transcript, Workspace } from "../lib/types";
+  import type { Episode, Job, Note, NoteAnnotation, NoteKind, Quiz, Review, Segment, Settings, StudyCard, Transcript, Workspace } from "../lib/types";
 
   type View = "episode" | "library" | "settings" | "due-cards";
   type EpisodeTab = "notes" | "transcript" | "assistant" | "quiz" | "cards";
@@ -87,13 +90,22 @@
   let customPrompt = "";
   let cueText = "";
   let link = "";
-  let noteAnnotation = "";
-  let annoDraft = "";
-  let annoDraftTime: number | undefined = undefined;
-  let annoRaw = false;
+  let noteAnnotations: NoteAnnotation[] = [];
+  let legacyNoteText = "";
+  let annoDraft: { quote?: string; prefix?: string; suffix?: string; time?: number; anchorTop?: number } | null = null;
+  let activeAnnoId = "";
+  let hoverAnnoId = "";
+  let annoFilter: "open" | "all" = "open";
+  let matchedAnnoIds = new Set<string>();
+  let annoAnchorTops: Record<string, number> = {};
+  let selAnchor: { quote: string; prefix: string; suffix: string } | null = null;
+  let selRectTop = 0;
   let draftSegments: Segment[] = [];
   let cueTextArea: HTMLTextAreaElement;
-  let noteArea: HTMLTextAreaElement;
+  let mdEditor: MarkdownEditor | undefined;
+  let feishuTrackEl: HTMLElement | undefined;
+  let hlFrame = 0;
+  let hlRunning = false;
   let cueSearch = "";
   let railCueSearch = "";
   let episodeSearch = "";
@@ -165,16 +177,13 @@
       return;
     }
     const target = headings[index];
-    if (!noteArea || !target) return;
-    let charOffset = 0;
-    let seen = 0;
+    if (!mdEditor || !target) return;
+    let charOffset = 0, seen = 0;
     for (const line of markdown.split("\n")) {
       const m = line.match(/^(#{1,3})\s+(.+?)\s*#*\s*$/);
       if (m) {
         if (seen === index || m[2]!.trim() === target.text) {
-          noteArea.focus();
-          noteArea.setSelectionRange(charOffset, charOffset + line.length);
-          noteArea.scrollTop = Math.max(0, (charOffset / Math.max(1, markdown.length)) * noteArea.scrollHeight - 40);
+          mdEditor.jumpToOffset(charOffset, charOffset + line.length);
           return;
         }
         seen += 1;
@@ -194,8 +203,12 @@
     });
   }
   $: rendered = renderMarkdown(showPreview ? stripLeadingH1(markdown) : markdown, assetUrls);
-  $: annoItems = parseAnnotations(noteAnnotation);
-  $: openAnnoCount = annoItems.filter((i) => !i.done).length;
+  $: openAnnoCount = noteAnnotations.filter((a) => !a.resolved).length;
+  $: if (view === "episode" && episodeTab === "notes" && showPreview && previewElement) {
+    void rendered; void noteAnnotations; void annoDraft; void activeAnnoId; void hoverAnnoId;
+    void annoFilter; void effectiveRailTab; void feishuTrackEl; void noteEditorOpen;
+    queueHighlightRefresh();
+  }
   $: headings = rendered
     ? [...new DOMParser().parseFromString(rendered, "text/html").body.querySelectorAll("h1,h2,h3")].map((el) => ({
         text: el.textContent?.trim() || "",
@@ -285,9 +298,10 @@
   $: mediaEpisodeCount = new Set(mediaAssets.map((item) => item.episodeId).filter(Boolean)).size;
   $: settingsDirty = JSON.stringify(settings) !== JSON.stringify(savedSettings);
   $: showStudy = view === "due-cards" || (view === "episode" && !!episode && (episodeTab === "quiz" || episodeTab === "cards"));
-  $: railHasTab = { toc: headings.length > 0, notes: !!currentNote, cues: !!transcript };
+  $: railHasTab = { toc: headings.length > 0, notes: !!currentNote || noteAnnotations.length > 0 || !!annoDraft, cues: !!transcript };
   $: effectiveRailTab = railHasTab[railTab] ? railTab : railHasTab.toc ? "toc" : railHasTab.notes ? "notes" : "cues";
   $: showRail = !sidePanelMode && railOpen && railHasTab[effectiveRailTab];
+  $: isFeishuRail = showRail && effectiveRailTab === "notes" && showPreview;
 
   const refreshOrigins = () => void browser.permissions.getAll().then(({ origins }) => (authorizedOrigins = origins || []));
   const refreshOpenTabs = () => void browser.tabs.query({ url: BILIBILI_MATCHES }).then((tabs) =>
@@ -302,7 +316,9 @@
 
   function syncNoteFields(note: Note | undefined) {
     title = note?.title || episode?.title || "";
-    markdown = note?.markdown || ""; noteAnnotation = note?.note || ""; customPrompt = note?.customPrompt || "";
+    markdown = note?.markdown || ""; customPrompt = note?.customPrompt || "";
+    noteAnnotations = readNoteAnnos(note); legacyNoteText = note?.note || "";
+    activeAnnoId = ""; annoDraft = null;
     editingRevision = note?.revision || 0; editingNoteId = note?.id || "";
   }
 
@@ -404,10 +420,50 @@
   }
   const focusOnMount = (node: HTMLInputElement) => { node.focus(); node.select(); return {}; };
 
+  function refreshHighlights() {
+    if (!previewElement || !showPreview) return;
+    hlRunning = true;
+    try {
+      const draftItem: NoteAnnotation[] = annoDraft?.quote
+        ? [{ id: "__draft__", quote: annoDraft.quote, prefix: annoDraft.prefix, suffix: annoDraft.suffix, resolved: false, createdAt: 0, comments: [] }]
+        : [];
+      const { matched, tops } = applyHighlights(previewElement, [...noteAnnotations, ...draftItem], activeAnnoId, hoverAnnoId, annoFilter === "all");
+      matchedAnnoIds = matched;
+      if (feishuTrackEl && showRail && effectiveRailTab === "notes") {
+        const delta = previewElement.getBoundingClientRect().top - feishuTrackEl.getBoundingClientRect().top;
+        annoAnchorTops = Object.fromEntries(Object.entries(tops).map(([id, y]) => [id, y + delta]));
+      } else {
+        annoAnchorTops = tops;
+      }
+    } finally { hlRunning = false; }
+  }
+
+  function queueHighlightRefresh() {
+    cancelAnimationFrame(hlFrame);
+    hlFrame = requestAnimationFrame(() => void tick().then(refreshHighlights));
+  }
+
   function enhancePreview(node: HTMLElement) {
     const onClick = (e: MouseEvent) => {
+      const mark = (e.target as HTMLElement).closest("mark.anno-mark") as HTMLElement | null;
+      if (mark?.dataset.annoId) {
+        const id = mark.dataset.annoId;
+        activeAnnoId = id;
+        if (sidePanelMode) noteEditorOpen = true;
+        else { railOpen = true; railTab = "notes"; }
+        void tick().then(() => document.querySelector(`[data-anno-card="${id}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
+        return;
+      }
       const a = (e.target as HTMLElement).closest('a[href^="#time="]') as HTMLAnchorElement | null;
       if (a) { e.preventDefault(); void jumpAt(Number(a.hash.slice(6))); }
+    };
+    const onOver = (e: MouseEvent) => {
+      const id = (e.target as HTMLElement).closest("mark.anno-mark")?.getAttribute("data-anno-id") || "";
+      if (id && id !== "__draft__" && hoverAnnoId !== id) hoverAnnoId = id;
+    };
+    const onOut = (e: MouseEvent) => {
+      const fromId = (e.target as HTMLElement).closest("mark.anno-mark")?.getAttribute("data-anno-id");
+      if (fromId && !(e.relatedTarget as HTMLElement | null)?.closest(`mark.anno-mark[data-anno-id="${fromId}"]`)) hoverAnnoId = "";
     };
     const enhance = () => {
       for (const table of node.querySelectorAll("table")) {
@@ -424,8 +480,13 @@
         wrap.appendChild(btn);
       }
     };
-    enhance(); node.addEventListener("click", onClick);
-    return { update: () => void tick().then(enhance), destroy: () => node.removeEventListener("click", onClick) };
+    const ro = new ResizeObserver(() => { if (!hlRunning && node === previewElement) queueHighlightRefresh(); });
+    ro.observe(node);
+    enhance(); node.addEventListener("click", onClick); node.addEventListener("mouseover", onOver); node.addEventListener("mouseout", onOut);
+    return {
+      update: () => void tick().then(() => { enhance(); if (node === previewElement) queueHighlightRefresh(); }),
+      destroy: () => { ro.disconnect(); node.removeEventListener("click", onClick); node.removeEventListener("mouseover", onOver); node.removeEventListener("mouseout", onOut); },
+    };
   }
 
   function extractNearestTime(node: Node | null): number | undefined {
@@ -436,10 +497,12 @@
   }
 
   function captureSelection() {
-    const sel = window.getSelection(), text = sel?.toString().trim() || "";
-    if (text.length < 4 || text.length > 600 || !sel?.rangeCount || !previewElement?.contains(sel.anchorNode)) { selQuote = ""; return; }
-    const rect = sel.getRangeAt(0).getBoundingClientRect();
-    selQuote = text; selStart = extractNearestTime(sel.anchorNode);
+    const sel = window.getSelection();
+    if (!sel?.rangeCount || !previewElement?.contains(sel.anchorNode)) { selQuote = ""; selAnchor = null; return; }
+    const range = sel.getRangeAt(0), anchor = captureAnchor(previewElement, range);
+    if (!anchor) { selQuote = ""; selAnchor = null; return; }
+    const rect = range.getBoundingClientRect();
+    selAnchor = anchor; selQuote = anchor.quote; selStart = extractNearestTime(sel.anchorNode); selRectTop = rect.top;
     selPos = { x: Math.max(12, Math.min(window.innerWidth - 250, rect.left)), y: Math.max(60, rect.top - 42) };
   }
 
@@ -612,7 +675,12 @@
     const file = event.clipboardData?.files[0];
     if (!file || !file.type.startsWith("image/")) return;
     event.preventDefault();
-    await run(async () => { markdown += `\n![图片](asset:${await addImage(file)})\n`; changed(); });
+    await run(async () => {
+      const mdImg = `\n![图片](asset:${await addImage(file)})\n`;
+      if (!showPreview && mdEditor) mdEditor.insertText(mdImg);
+      else markdown += mdImg;
+      changed();
+    });
   }
 
   function saveMedia(kind: "audio" | "video" | "combined") {
@@ -662,16 +730,12 @@
     return typeof res?.time === "number" ? res.time : undefined;
   }
 
-  async function insertStamp(target: "note" | "anno") {
+  async function insertStamp() {
     const sec = await syncBilibiliTime();
     if (sec === undefined) { message = "未找到正在播放当前分集的 B 站标签页。"; return; }
-    if (target === "anno" && !annoRaw) { annoDraftTime = sec; return; }
-    const stamp = `[${clock(sec)}] `;
-    if (target === "anno") { noteAnnotation = noteAnnotation.trim() ? `${noteAnnotation.trimEnd()}\n- [ ] ${stamp}` : `- [ ] ${stamp}`; changed(); return; }
-    const pos = noteArea?.selectionStart ?? markdown.length;
-    markdown = `${markdown.slice(0, pos)} ${stamp}${markdown.slice(noteArea?.selectionEnd ?? pos)}`;
+    const stamp = ` [${clock(sec)}] `;
+    if (mdEditor) mdEditor.insertText(stamp); else markdown += stamp;
     changed();
-    void tick().then(() => { noteArea?.focus(); noteArea?.setSelectionRange(pos + stamp.length + 1, pos + stamp.length + 1); });
   }
 
   async function captureFrameToNote() {
@@ -782,8 +846,9 @@
     const previous = currentNote;
     const note: Note = {
       ...(previous || {}), id: editingNoteId || previous?.id || crypto.randomUUID(), episodeId: episode.id, kind: selectedKind,
-      title: title.trim() || episode.title, markdown, note: noteAnnotation, customPrompt: selectedKind === "custom" ? customPrompt : undefined,
-      transcriptId: transcript?.id, sourceRevision: transcript?.revision, state, revision: editingRevision, updatedAt: Date.now(),
+      title: title.trim() || episode.title, markdown, note: noteAnnotations.length ? "" : legacyNoteText, annotations: noteAnnotations,
+      customPrompt: selectedKind === "custom" ? customPrompt : undefined, transcriptId: transcript?.id,
+      sourceRevision: transcript?.revision, state, revision: editingRevision, updatedAt: Date.now(),
     };
     const saved = await saveNote(note, editingRevision);
     editingRevision = saved.revision; editingNoteId = saved.id;
@@ -800,9 +865,7 @@
     const nextMark = currentNote.mark === mark ? undefined : mark;
     const epNotes = allNotes.filter((n) => n.episodeId === episode!.id);
     await db.transaction("rw", db.notes, async () => {
-      for (const n of epNotes) {
-        await db.notes.update(n.id, { mark: nextMark, updatedAt: Date.now() });
-      }
+      for (const n of epNotes) await db.notes.update(n.id, { mark: nextMark, updatedAt: Date.now() });
     });
   }
   function toggleSectionMark(h: string) {
@@ -811,11 +874,50 @@
     if (next) sectionMarks[h] = next; else delete sectionMarks[h];
     void updateNoteMeta({ sectionMarks });
   }
-  const saveAnnos = (items: AnnoItem[]) => { noteAnnotation = serializeAnnotations(items); changed(); };
-  function addAnno() {
-    if (!annoDraft.trim()) return;
-    saveAnnos([...annoItems, { done: false, ...(annoDraftTime !== undefined ? { time: annoDraftTime } : {}), text: annoDraft.trim() }]);
-    annoDraft = ""; annoDraftTime = undefined;
+  async function saveAnnotations(next: NoteAnnotation[]) {
+    noteAnnotations = next;
+    legacyNoteText = "";
+    clearTimeout(saveTimer);
+    if (!currentNote && !markdown.trim()) return;
+    await run(async () => { await writeCurrentNote("done"); noteDirty = false; });
+  }
+  const createAnno = (draft: NonNullable<typeof annoDraft>, text: string) => {
+    const item: NoteAnnotation = {
+      id: crypto.randomUUID(),
+      ...(draft.quote ? { quote: draft.quote, prefix: draft.prefix, suffix: draft.suffix } : {}),
+      ...(draft.time !== undefined ? { time: draft.time } : {}),
+      resolved: false,
+      createdAt: Date.now(),
+      comments: [{ id: crypto.randomUUID(), text, createdAt: Date.now() }],
+    };
+    annoDraft = null; activeAnnoId = item.id;
+    void saveAnnotations([...noteAnnotations, item]);
+  };
+  const replyAnno = (id: string, text: string) =>
+    void saveAnnotations(noteAnnotations.map((a) => (a.id === id ? { ...a, comments: [...a.comments, { id: crypto.randomUUID(), text, createdAt: Date.now() }] } : a)));
+  const toggleAnnoResolve = (id: string) =>
+    void saveAnnotations(noteAnnotations.map((a) => (a.id === id ? { ...a, resolved: !a.resolved } : a)));
+  const deleteAnno = (id: string, commentId?: string) => {
+    if (!commentId) {
+      if (activeAnnoId === id) activeAnnoId = "";
+      void saveAnnotations(noteAnnotations.filter((a) => a.id !== id));
+    } else {
+      void saveAnnotations(noteAnnotations.map((a) => (a.id === id ? { ...a, comments: a.comments.filter((c) => c.id !== commentId) } : a)));
+    }
+  };
+  function selectAnno(id: string) {
+    activeAnnoId = id;
+    const mark = previewElement?.querySelector<HTMLElement>(`mark.anno-mark[data-anno-id="${id}"]`);
+    if (!mark) return;
+    mark.scrollIntoView({ behavior: "smooth", block: "center" });
+    mark.classList.add("is-pulse");
+    setTimeout(() => mark.classList.remove("is-pulse"), 1200);
+  }
+  async function startGeneralAnno() {
+    const time = await syncBilibiliTime();
+    annoDraft = { ...(time !== undefined ? { time } : {}), anchorTop: 0 };
+    activeAnnoId = "";
+    if (sidePanelMode) noteEditorOpen = true; else { railOpen = true; railTab = "notes"; }
   }
 
   async function queueNote(mediaOnly = false) {
@@ -1038,17 +1140,31 @@
       title: `在 ${clock(sec)} 标疑点 / 记批注`, inputLabel: "疑问或关键要点",
       actions: [{ value: "cancel", label: "取消", kind: "secondary" }, { value: "ok", label: "存入批注", kind: "primary" }],
     });
-    if (ans === "ok" && modalInput.trim()) await saveToAnnotation(`- [ ] [${clock(sec)}] ${modalInput.trim()}`);
+    if (ans === "ok" && modalInput.trim()) await saveToAnnotation(modalInput.trim(), sec);
   }
 
-  async function saveToAnnotation(text: string) {
-    const clean = text.replace(/^#+\s*/gm, "").replace(/^>\s*/gm, "").replace(/\s*\n+\s*/g, " ").trim();
-    const line = /^-\s*\[[ xX]\]/.test(text.trim()) ? text.trim() : `- [ ] ${clean}`;
-    noteAnnotation = noteAnnotation.trim() ? `${noteAnnotation.trimEnd()}\n${line}` : line;
-    if (sidePanelMode) noteEditorOpen = true;
-    else { railOpen = true; railTab = "notes"; }
-    await writeCurrentNote("done");
+  async function saveToAnnotation(text: string, time?: number) {
+    const parsed = time === undefined ? parseAnnotations(text)[0] : undefined;
+    const clean = (parsed?.text || text.replace(/^#+\s*/gm, "").replace(/^>\s*/gm, "").replace(/\s*\n+\s*/g, " ")).trim();
+    if (!clean) return;
+    const item: NoteAnnotation = {
+      id: crypto.randomUUID(),
+      ...((time ?? parsed?.time) !== undefined ? { time: time ?? parsed?.time } : {}),
+      resolved: false, createdAt: Date.now(), comments: [{ id: crypto.randomUUID(), text: clean, createdAt: Date.now() }],
+    };
+    if (sidePanelMode) noteEditorOpen = true; else { railOpen = true; railTab = "notes"; }
+    await saveAnnotations([...noteAnnotations, item]);
+    activeAnnoId = item.id;
     message = "已存入笔记批注。";
+  }
+
+  function startSelectionAnno() {
+    if (!selAnchor) return;
+    const previewTop = previewElement?.getBoundingClientRect().top ?? 0;
+    annoDraft = { ...selAnchor, ...(selStart !== undefined ? { time: selStart } : {}), anchorTop: Math.max(0, selRectTop - previewTop) };
+    selQuote = ""; selAnchor = null; activeAnnoId = "";
+    if (sidePanelMode) noteEditorOpen = true; else { railOpen = true; railTab = "notes"; }
+    window.getSelection()?.removeAllRanges();
   }
 
   async function confirmCardsMode(): Promise<"append" | "replace" | null> {
@@ -1162,17 +1278,8 @@
 {/snippet}
 
 {#snippet kindSelect()}
-  <select
-    id="sidepanel-note-kind"
-    name="sidepanel-note-kind"
-    aria-label="笔记形式"
-    value={selectedKind}
-    onchange={(e) => void switchKind(e.currentTarget.value as NoteKind)}
-    style="width:auto;min-height:var(--h-sm);padding:2px 6px;font-size:12.5px"
-  >
-    {#each Object.entries(labels) as [k, l]}
-      <option value={k}>{l}</option>
-    {/each}
+  <select id="sidepanel-note-kind" name="sidepanel-note-kind" aria-label="笔记形式" value={selectedKind} onchange={(e) => void switchKind(e.currentTarget.value as NoteKind)} style="width:auto;min-height:var(--h-sm);padding:2px 6px;font-size:12.5px">
+    {#each Object.entries(labels) as [k, l]}<option value={k}>{l}</option>{/each}
   </select>
 {/snippet}
 
@@ -1181,13 +1288,7 @@
     {#each Object.entries(labels) as [kind, label]}
       {@const kNote = notes.find((n) => n.kind === kind)}
       {@const dotCls = kNote ? (isNoteComplete(kNote) ? "done" : isBusy(kNote.state) ? "active" : "error") : ""}
-      <button
-        class="kind-pill"
-        class:active={selectedKind === kind}
-        aria-pressed={selectedKind === kind}
-        title={descriptions[kind as NoteKind]}
-        onclick={() => switchKind(kind as NoteKind)}
-      >
+      <button class="kind-pill" class:active={selectedKind === kind} aria-pressed={selectedKind === kind} title={descriptions[kind as NoteKind]} onclick={() => switchKind(kind as NoteKind)}>
         {#if dotCls}<span class="dot {dotCls}" aria-hidden="true"></span>{/if}{label}
       </button>
     {/each}
@@ -1197,10 +1298,7 @@
 {#snippet customPromptBox()}
   {#if selectedKind === "custom"}
     <div class="panel fields">
-      <label for="custom-prompt">
-        自定义要求
-        <textarea id="custom-prompt" name="custom-prompt" rows="3" bind:value={customPrompt} oninput={changed} placeholder="说明你希望如何整理这讲视频"></textarea>
-      </label>
+      <label for="custom-prompt">自定义要求<textarea id="custom-prompt" name="custom-prompt" rows="3" bind:value={customPrompt} oninput={changed} placeholder="说明你希望如何整理这讲视频"></textarea></label>
     </div>
   {/if}
 {/snippet}
@@ -1210,9 +1308,7 @@
     <div class="toolbar" class:open-tabs-bar={!prefix}>
       <span class="hint">{prefix || "已打开的 B 站视频，点击直接载入："}</span>
       {#each openTabs as tab}
-        <button type="button" class="open-tab-chip" title={tab.url} onclick={() => { link = tab.url; void openLink(tab.id); }}>
-          {tab.title}
-        </button>
+        <button type="button" class="open-tab-chip" title={tab.url} onclick={() => { link = tab.url; void openLink(tab.id); }}>{tab.title}</button>
       {/each}
     </div>
   {/if}
@@ -1222,27 +1318,13 @@
   <div class="toolbar">
     <span class="hint">快速预设：</span>
     {#each presets as [name, url, model]}
-      <button
-        type="button"
-        class="open-tab-chip"
-        onclick={() => {
-          settings[target].url = url;
-          settings[target].model = model;
-        }}
-      >
-        {name}
-      </button>
+      <button type="button" class="open-tab-chip" onclick={() => { settings[target].url = url; settings[target].model = model; }}>{name}</button>
     {/each}
   </div>
 {/snippet}
 
 {#snippet themeBtn()}
-  <button
-    class="icon-btn"
-    aria-label="切换明暗主题"
-    title={`切换${resolvedDark ? "浅色" : "深色"}主题`}
-    onclick={() => applyTheme(resolvedDark ? "light" : "dark")}
-  >
+  <button class="icon-btn" aria-label="切换明暗主题" title={`切换${resolvedDark ? "浅色" : "深色"}主题`} onclick={() => applyTheme(resolvedDark ? "light" : "dark")}>
     {@html icon(resolvedDark ? "sun" : "moon", 15)}
   </button>
 {/snippet}
@@ -1254,67 +1336,27 @@
   </aside>
 {/snippet}
 
-{#snippet annotationPanel()}
-  <div class="toolbar" style="justify-content:space-between;margin-bottom:6px">
-    <span class="hint">{annoItems.length ? `待解决 ${openAnnoCount}/${annoItems.length}` : "暂无批注"}</span>
-    <button type="button" class="ghost btn-sm" onclick={() => (annoRaw = !annoRaw)}>
-      {annoRaw ? "清单" : "源码"}
-    </button>
-  </div>
-  {#if annoRaw}
-    <textarea
-      id="anno-raw"
-      name="anno-raw"
-      aria-label="批注源码"
-      rows="5"
-      bind:value={noteAnnotation}
-      oninput={changed}
-      placeholder="记下学习疑问、踩坑记录或时间戳心得…"
-    ></textarea>
-  {:else}
-    {#if annoItems.length}
-      <div class="anno-list">
-        {#each annoItems as item, idx}
-          <div class="anno-row" class:is-done={item.done}>
-            <input
-              id={`anno-done-${idx}`}
-              name="anno-done"
-              type="checkbox"
-              checked={item.done}
-              aria-label="标记已解决"
-              onchange={() => saveAnnos(annoItems.map((x, i) => (i === idx ? { ...x, done: !x.done } : x)))}
-            />
-            {#if item.time !== undefined}
-              <button type="button" class="cue-time" onclick={() => jumpAt(item.time!)}>{clock(item.time)}</button>
-            {/if}
-            <span class="anno-text">{item.text}</span>
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label="删除批注"
-              onclick={() => saveAnnos(annoItems.filter((_, i) => i !== idx))}
-            >
-              ×
-            </button>
-          </div>
-        {/each}
-      </div>
-    {/if}
-    <form class="anno-add" onsubmit={(e) => { e.preventDefault(); addAnno(); }}>
-      <input
-        id="anno-draft"
-        name="anno-draft"
-        aria-label="新增批注"
-        bind:value={annoDraft}
-        placeholder={annoDraftTime !== undefined ? `[${clock(annoDraftTime)}] 输入疑问或要点…` : "记录疑问或要点…"}
-        style="min-height:var(--h-sm)"
-      />
-      <button type="button" class="ghost btn-sm" title="插入当前视频时间" onclick={() => insertStamp("anno")}>
-        {annoDraftTime !== undefined ? clock(annoDraftTime) : "时间"}
-      </button>
-      <button class="secondary btn-sm" disabled={!annoDraft.trim()}>添加</button>
-    </form>
-  {/if}
+{#snippet annoRail(floating: boolean)}
+  <AnnoRail
+    items={noteAnnotations}
+    draft={annoDraft}
+    matchedIds={matchedAnnoIds}
+    anchorTops={annoAnchorTops}
+    activeId={activeAnnoId}
+    hoverId={hoverAnnoId}
+    bind:filter={annoFilter}
+    {floating}
+    bind:trackEl={feishuTrackEl}
+    onCreate={createAnno}
+    onCancelDraft={() => (annoDraft = null)}
+    onReply={replyAnno}
+    onToggleResolve={toggleAnnoResolve}
+    onDelete={deleteAnno}
+    onSelect={selectAnno}
+    onHover={(id) => (hoverAnnoId = id)}
+    onJumpTime={(sec) => void jumpAt(sec)}
+    onStartGeneral={() => void startGeneralAnno()}
+  />
 {/snippet}
 
 <div class="shell" class:sidepanel={sidePanelMode}>
@@ -1324,30 +1366,18 @@
       <span><strong>KeJi Note</strong><small>课记 · 让知识留下来</small></span>
     </div>
     <nav aria-label="主导航">
-      <button class="nav-btn" class:active={view === "episode"} onclick={() => navigate("episode")}>
-        {@html icon("note")} <span>{sidePanelMode ? "课程" : "当前课程"}</span>
-      </button>
-      <button class="nav-btn" class:active={view === "library"} onclick={() => navigate("library")}>
-        {@html icon("library")} <span>课程库</span>
-      </button>
+      <button class="nav-btn" class:active={view === "episode"} onclick={() => navigate("episode")}>{@html icon("note")} <span>{sidePanelMode ? "课程" : "当前课程"}</span></button>
+      <button class="nav-btn" class:active={view === "library"} onclick={() => navigate("library")}>{@html icon("library")} <span>课程库</span></button>
       <button class="nav-btn" class:active={view === "due-cards"} onclick={openDueCards}>
         {@html icon("cards")} <span>{sidePanelMode ? "复习" : "待复习"}</span>
         {#if dueCardCount}<span class="badge-count" title="到期闪卡">{dueCardCount}</span>{/if}
       </button>
-      <button class="nav-btn nav-spacer" class:active={view === "settings"} onclick={() => navigate("settings")}>
-        {@html icon("settings")} <span>设置</span>
-      </button>
+      <button class="nav-btn nav-spacer" class:active={view === "settings"} onclick={() => navigate("settings")}>{@html icon("settings")} <span>设置</span></button>
     </nav>
     {#if sidePanelMode}
       <div class="toolbar sidepanel-tools">
         {@render taskMenu(false)} {@render themeBtn()}
-        <button
-          class="ghost btn-sm"
-          onclick={async () => {
-            if (view === "settings" && settingsDirty && !(await confirmSettingsLeave())) return;
-            void expand();
-          }}
-        >
+        <button class="ghost btn-sm" onclick={async () => { if (view === "settings" && settingsDirty && !(await confirmSettingsLeave())) return; void expand(); }}>
           {@html icon("expand", 14)} 全屏
         </button>
       </div>
@@ -1361,28 +1391,16 @@
       <header>
         <div class="header-left">
           {#if view === "episode" && fromLibrary && episode}
-            <button class="ghost btn-sm" onclick={() => { fromLibrary = false; allDueMode = false; view = "library"; }}>
-              {@html icon("back", 14)} 课程库
-            </button>
+            <button class="ghost btn-sm" onclick={() => { fromLibrary = false; allDueMode = false; view = "library"; }}>{@html icon("back", 14)} 课程库</button>
           {/if}
           <span class="header-title">
-            {view === "settings"
-              ? "设置"
-              : view === "library"
-                ? "课程库"
-                : view === "due-cards"
-                  ? "待复习闪卡"
-                  : episode
-                    ? episode.courseTitle
-                    : "当前课程"}
+            {view === "settings" ? "设置" : view === "library" ? "课程库" : view === "due-cards" ? "待复习闪卡" : episode ? episode.courseTitle : "当前课程"}
           </span>
         </div>
         <div class="toolbar">
           {@render taskMenu(true)} {@render themeBtn()}
           {#if view === "episode" && episode}
-            <button class="ghost btn-sm" onclick={openSidePanel}>
-              {@html icon("sidebar", 14)} 侧边栏
-            </button>
+            <button class="ghost btn-sm" onclick={openSidePanel}>{@html icon("sidebar", 14)} 侧边栏</button>
           {/if}
         </div>
       </header>
@@ -1425,22 +1443,10 @@
             <div class="list" style="margin-top:10px">
               {#each recentEpisodes as item (item.primary.episodeId)}
                 <div class="library-row">
-                  <button
-                    onclick={() =>
-                      item.ep
-                        ? void openEpisodeTarget(item.ep, item.primary.kind, "notes", true)
-                        : void openWorkspaceInPlace(item.primary.episodeId, item.primary.kind)}
-                  >
+                  <button onclick={() => (item.ep ? void openEpisodeTarget(item.ep, item.primary.kind, "notes", true) : void openWorkspaceInPlace(item.primary.episodeId, item.primary.kind))}>
                     <span>
-                      <strong>
-                        {item.ep?.title || item.primary.title}
-                        {#each item.notes as n}
-                          <span class="kind-tag">{labels[n.kind]}</span>
-                        {/each}
-                      </strong>
-                      <small>
-                        {item.ep ? `${item.ep.courseTitle} · ` : ""}{noteStatusText(item.primary)} · {new Date(item.latest).toLocaleDateString("zh-CN")}
-                      </small>
+                      <strong>{item.ep?.title || item.primary.title}{#each item.notes as n}<span class="kind-tag">{labels[n.kind]}</span>{/each}</strong>
+                      <small>{item.ep ? `${item.ep.courseTitle} · ` : ""}{noteStatusText(item.primary)} · {new Date(item.latest).toLocaleDateString("zh-CN")}</small>
                     </span>
                     <span class="hint row-action">打开 →</span>
                   </button>
@@ -1451,7 +1457,7 @@
         </div>
 
       {:else if view === "episode" && episode}
-        <div class="episode-wrap">
+        <div class="episode-wrap" class:is-editing={episodeTab === "notes" && !showPreview}>
           <div class="course-head">
             <div class="course-head-main">
               <h1>{episode.title}</h1>
@@ -1462,18 +1468,12 @@
             <div class="course-head-side">
               <div class="toolbar">
                 {#if !sidePanelMode}
-                  <a class="ghost btn-sm" href={episode.url} target="_blank" rel="noopener noreferrer">
-                    原视频 {@html icon("external", 13)}
-                  </a>
+                  <a class="ghost btn-sm" href={episode.url} target="_blank" rel="noopener noreferrer">原视频 {@html icon("external", 13)}</a>
                 {/if}
                 <details class="menu" use:clampMenu>
                   <summary class="icon-btn" aria-label="分集与视频操作">{@html icon("more", 15)}</summary>
                   <div class="menu-panel">
-                    {#if sidePanelMode}
-                      <a href={episode.url} target="_blank" rel="noopener noreferrer">
-                        打开原视频 {@html icon("external", 13)}
-                      </a>
-                    {/if}
+                    {#if sidePanelMode}<a href={episode.url} target="_blank" rel="noopener noreferrer">打开原视频 {@html icon("external", 13)}</a>{/if}
                     <button onclick={() => { link = episode!.url; changeVideoOpen = !changeVideoOpen; }}>更换视频链接</button>
                     <div class="menu-sep"></div>
                     {@render mediaMenuItems()}
@@ -1531,13 +1531,10 @@
                 </div>
                 <h2>{episode.courseTitle}</h2>
                 <span class="hint">共 {episode.pages.length} 讲 · 已整理 {courseOrg} 讲 · 已掌握 {courseMastered} 讲</span>
-                <div class="progress-bar" aria-hidden="true">
-                  <span style:width={`${Math.round((courseOrg / episode.pages.length) * 100)}%`}></span>
-                </div>
+                <div class="progress-bar" aria-hidden="true"><span style:width={`${Math.round((courseOrg / episode.pages.length) * 100)}%`}></span></div>
                 <div class="toolbar">
                   <button
-                    class="secondary btn-sm"
-                    style="flex:1"
+                    class="secondary btn-sm" style="flex:1"
                     title={!readyNoteEpisodes.length && pendingEpisodes.length ? "剩余讲次暂无文字稿，请先点击批量转写" : undefined}
                     disabled={busy || !readyNoteEpisodes.length || !hasModel || (selectedKind === "custom" && !customPrompt.trim())}
                     onclick={queueMissingNotes}
@@ -1545,9 +1542,7 @@
                     批量生成{labels[selectedKind]}（{readyNoteEpisodes.length}）
                   </button>
                   {#if missingAsrCount}
-                    <button class="secondary btn-sm" disabled={busy} onclick={queueMissingAsr}>
-                      批量转写（{missingAsrCount}）
-                    </button>
+                    <button class="secondary btn-sm" disabled={busy} onclick={queueMissingAsr}>批量转写（{missingAsrCount}）</button>
                   {/if}
                 </div>
                 <input id="episode-search" name="episode-search" aria-label="搜索选集" bind:value={episodeSearch} placeholder="搜索集数或小节标题…" />
@@ -1558,21 +1553,11 @@
                   {@const epNotes = allNotes.filter((n) => n.episodeId === epId)}
                   {@const epDue = activeCards.filter((c) => c.episodeId === epId && c.dueAt <= Date.now()).length}
                   {@const statusLabel = isEpisodeMastered(epId, allNotes, allQuizzes) ? " · 已掌握" : epNotes.some(isNoteComplete) ? " · 已整理" : epNotes.some((n) => isBusy(n.state)) ? " · 生成中" : ""}
-                  <button
-                    class:active={page.page === episode.page}
-                    aria-current={page.page === episode.page ? "true" : undefined}
-                    disabled={busy}
-                    onclick={() => {
-                      closeDrawer();
-                      if (page.page !== episode!.page) void selectPage(page.page);
-                    }}
-                  >
+                  <button class:active={page.page === episode.page} aria-current={page.page === episode.page ? "true" : undefined} disabled={busy} onclick={() => { closeDrawer(); if (page.page !== episode!.page) void selectPage(page.page); }}>
                     <span class="episode-number">{String(page.page).padStart(2, "0")}</span>
                     <span class="episode-copy">
                       <strong>{page.title.replace(/^\d+[.\s·]+/, "")}</strong>
-                      <small>
-                        {clock(page.duration)}{statusLabel}{page.page === episode.page ? " · 当前" : ""}{transcriptEpIds.has(epId) ? (epNotes.some(isNoteComplete) ? "" : " · 有文字稿") : " · 待转写"}{epDue ? ` · ${epDue}卡到期` : ""}
-                      </small>
+                      <small>{clock(page.duration)}{statusLabel}{page.page === episode.page ? " · 当前" : ""}{transcriptEpIds.has(epId) ? (epNotes.some(isNoteComplete) ? "" : " · 有文字稿") : " · 待转写"}{epDue ? ` · ${epDue}卡到期` : ""}</small>
                     </span>
                   </button>
                 {:else}
@@ -1652,12 +1637,8 @@
                     </details>
                   {/if}
 
-                  {#if sidePanelMode && currentNote}
-                    <button
-                      class="secondary btn-sm"
-                      aria-pressed={noteEditorOpen}
-                      onclick={() => (noteEditorOpen = !noteEditorOpen)}
-                    >
+                  {#if sidePanelMode && (currentNote || noteAnnotations.length || annoDraft)}
+                    <button class="secondary btn-sm" aria-pressed={noteEditorOpen} onclick={() => (noteEditorOpen = !noteEditorOpen)}>
                       {@html icon("comment", 14)} 批注{openAnnoCount ? ` (${openAnnoCount})` : ""}
                     </button>
                   {/if}
@@ -1669,21 +1650,11 @@
                         {#each headings as heading, index}
                           {@const sm = heading.level === sectionLevel ? currentNote?.sectionMarks?.[heading.text] : undefined}
                           <div class="toc-row">
-                            <button
-                              title={heading.text}
-                              style:padding-left={`${10 + (heading.level - 1) * 12}px`}
-                              onclick={() => scrollHeading(index)}
-                            >
+                            <button title={heading.text} style:padding-left={`${10 + (heading.level - 1) * 12}px`} onclick={() => scrollHeading(index)}>
                               {heading.text}
                             </button>
                             {#if heading.level === sectionLevel && currentNote}
-                              <button
-                                type="button"
-                                class="sec-mark"
-                                data-sec={sm || ""}
-                                title="标记本节：存疑 / 已懂"
-                                onclick={() => toggleSectionMark(heading.text)}
-                              >
+                              <button type="button" class="sec-mark" data-sec={sm || ""} title="标记本节：存疑 / 已懂" onclick={() => toggleSectionMark(heading.text)}>
                                 {sm === "ok" ? "✓" : sm === "doubt" ? "?" : "○"}
                               </button>
                             {/if}
@@ -1694,34 +1665,14 @@
                   {/if}
 
                   {#if !sidePanelMode && !showRail && (railHasTab.toc || railHasTab.notes || railHasTab.cues)}
-                    <button class="secondary btn-sm rail-toggle" onclick={() => (railOpen = true)}>
-                      {@html icon("sidebar", 14)} 辅助栏
-                    </button>
+                    <button class="secondary btn-sm rail-toggle" onclick={() => (railOpen = true)}>{@html icon("sidebar", 14)} 辅助栏</button>
                   {/if}
 
                   <div class="seg-tabs" role="group" aria-label="笔记视图模式">
-                    <button
-                      type="button"
-                      class:active={showPreview}
-                      onclick={() => {
-                        if (!showPreview) {
-                          if (noteDirty) void flushNote();
-                          showPreview = true;
-                        }
-                      }}
-                    >
+                    <button type="button" class:active={showPreview} onclick={() => { if (!showPreview) { if (noteDirty) void flushNote(); showPreview = true; } }}>
                       阅读
                     </button>
-                    <button
-                      type="button"
-                      class:active={!showPreview}
-                      onclick={() => {
-                        if (showPreview) {
-                          showPreview = false;
-                          void tick().then(() => noteArea?.focus());
-                        }
-                      }}
-                    >
+                    <button type="button" class:active={!showPreview} onclick={() => { if (showPreview) { showPreview = false; void tick().then(() => mdEditor?.focus()); } }}>
                       {@html icon("edit", 13)} 编辑
                     </button>
                   </div>
@@ -1793,8 +1744,8 @@
                     <h2 class="note-display-title">{title}</h2>
                   {/if}
 
-                  {#if sidePanelMode && noteEditorOpen && currentNote}
-                    <section class="panel">{@render annotationPanel()}</section>
+                  {#if sidePanelMode && noteEditorOpen && (currentNote || noteAnnotations.length || annoDraft)}
+                    <section class="panel">{@render annoRail(false)}</section>
                   {/if}
 
                   {#if showRevisions}
@@ -1824,47 +1775,39 @@
                     </article>
                   {:else}
                     <div class="fields">
-                      <textarea
-                        id="note-markdown"
-                        name="note-markdown"
-                        class="markdown"
-                        bind:this={noteArea}
-                        bind:value={markdown}
-                        oninput={changed}
-                        onpaste={pasteImage}
-                        placeholder="在这里编辑 Markdown 笔记；支持直接粘贴截图，修改会自动保存并生成修订记录。"
-                      ></textarea>
+                      <MarkdownEditor
+                        bind:this={mdEditor}
+                        value={markdown}
+                        placeholder="在这里编辑 Markdown 笔记；支持语法高亮、Ctrl/Cmd+F 查找与直接粘贴截图。"
+                        onChange={(next) => { markdown = next; changed(); }}
+                        onPasteImage={pasteImage}
+                        onSave={() => { if (noteDirty) void flushNote("笔记已保存。"); }}
+                      />
                       <div class="actions">
                         <span class="spacer">
-                          {transcript ? `来源：${sourceLabels[transcript.source]}` : "尚无文字稿"} · {markdown.length.toLocaleString("zh-CN")} 字 · {noteDirty ? "保存中…" : "已自动保存"} · Ctrl/Cmd+S
+                          {transcript ? `来源：${sourceLabels[transcript.source]}` : "尚无文字稿"} · {markdown.length.toLocaleString("zh-CN")} 字 · {noteDirty ? "保存中…" : "已自动保存"} · Ctrl/Cmd+S · Ctrl/Cmd+F 查找
                         </span>
-                        <button type="button" class="secondary btn-sm" onclick={() => insertStamp("note")}>
-                          {@html icon("clock", 13)} 插入当前时间
-                        </button>
+                        <button type="button" class="secondary btn-sm" onclick={insertStamp}>{@html icon("clock", 13)} 插入当前时间</button>
                       </div>
                     </div>
                   {/if}
                 </div>
 
                 {#if showRail}
-                  <aside class="side-rail panel rail-toc-box" aria-label="学习辅助栏">
-                    <div class="toolbar" style="justify-content:space-between;margin-bottom:8px">
-                      <div class="seg-tabs" role="tablist" aria-label="辅助面板切换">
-                        {#each [["toc", "大纲"], ["notes", "批注"], ["cues", "字幕"]] as const as [t, label]}
-                          {#if railHasTab[t]}
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={effectiveRailTab === t}
-                              class:active={effectiveRailTab === t}
-                              onclick={() => (railTab = t)}
-                            >
-                              {t === "notes" && openAnnoCount ? `${label} (${openAnnoCount})` : label}
-                            </button>
-                          {/if}
-                        {/each}
+                  <aside class="side-rail panel rail-toc-box" class:is-feishu={isFeishuRail} aria-label="学习辅助栏">
+                    <div class:rail-head-sticky={isFeishuRail}>
+                      <div class="toolbar" style="justify-content:space-between;margin-bottom:8px">
+                        <div class="seg-tabs" role="tablist" aria-label="辅助面板切换">
+                          {#each [["toc", "大纲"], ["notes", "批注"], ["cues", "字幕"]] as const as [t, label]}
+                            {#if railHasTab[t]}
+                              <button type="button" role="tab" aria-selected={effectiveRailTab === t} class:active={effectiveRailTab === t} onclick={() => (railTab = t)}>
+                                {t === "notes" && openAnnoCount ? `${label} (${openAnnoCount})` : label}
+                              </button>
+                            {/if}
+                          {/each}
+                        </div>
+                        <button class="ghost btn-sm muted" onclick={() => (railOpen = false)}>收起</button>
                       </div>
-                      <button class="ghost btn-sm muted" onclick={() => (railOpen = false)}>收起</button>
                     </div>
                     {#if effectiveRailTab === "toc"}
                       {@const marks = Object.values(currentNote?.sectionMarks || {})}
@@ -1877,48 +1820,28 @@
                         {#each headings as heading, index}
                           {@const sm = heading.level === sectionLevel ? currentNote?.sectionMarks?.[heading.text] : undefined}
                           <div class="toc-row">
-                            <button
-                              class:active={index === activeHeadingIdx}
-                              title={heading.text}
-                              style:padding-left={`${8 + (heading.level - 1) * 10}px`}
-                              onclick={() => scrollHeading(index)}
-                            >
+                            <button class:active={index === activeHeadingIdx} title={heading.text} style:padding-left={`${8 + (heading.level - 1) * 10}px`} onclick={() => scrollHeading(index)}>
                               {heading.text}
                             </button>
                             {#if heading.level === sectionLevel && currentNote}
-                              <button
-                                type="button"
-                                class="sec-mark"
-                                data-sec={sm || ""}
-                                title="标记本节：存疑 / 已懂"
-                                onclick={() => toggleSectionMark(heading.text)}
-                              >
+                              <button type="button" class="sec-mark" data-sec={sm || ""} title="标记本节：存疑 / 已懂" onclick={() => toggleSectionMark(heading.text)}>
                                 {sm === "ok" ? "✓" : sm === "doubt" ? "?" : "○"}
                               </button>
                             {/if}
                           </div>
                         {/each}
                       </div>
-                    {:else if effectiveRailTab === "notes" && currentNote}
-                      {@render annotationPanel()}
+                    {:else if effectiveRailTab === "notes"}
+                      {@render annoRail(isFeishuRail)}
                     {:else if effectiveRailTab === "cues" && transcript}
                       <div class="toolbar" style="margin-bottom:8px">
-                        <input
-                          id="rail-cue-search"
-                          name="rail-cue-search"
-                          aria-label="筛选字幕"
-                          bind:value={railCueSearch}
-                          placeholder="搜索字幕…"
-                          style="flex:1;min-height:var(--h-sm)"
-                        />
+                        <input id="rail-cue-search" name="rail-cue-search" aria-label="筛选字幕" bind:value={railCueSearch} placeholder="搜索字幕…" style="flex:1;min-height:var(--h-sm)" />
                         <button class="ghost btn-sm" aria-pressed={followVideo} onclick={() => (followVideo = !followVideo)}>跟随</button>
                       </div>
                       <div class="cue-list rail-cues">
                         {#each railCues as { seg, idx } (idx)}
                           <div id={`rail-cue-${idx}`} class="cue-row" class:active-cue={idx === activeCueIdx}>
-                            {#if seg.start !== undefined}
-                              <button class="cue-time" onclick={() => jumpAt(seg.start!)}>{clock(seg.start)}</button>
-                            {/if}
+                            {#if seg.start !== undefined}<button class="cue-time" onclick={() => jumpAt(seg.start!)}>{clock(seg.start)}</button>{/if}
                             <span>{seg.text}</span>
                           </div>
                         {/each}
@@ -1930,45 +1853,17 @@
 
               {#if selQuote}
                 <div class="sel-pop" style:left={`${selPos.x}px`} style:top={`${selPos.y}px`}>
-                  <button
-                    type="button"
-                    onclick={() => {
-                      assistantDraft = { task: "ask", text: `关于笔记中的这段内容：\n> ${selQuote}\n\n请进一步解释或举例说明：` };
-                      selQuote = "";
-                      episodeTab = "assistant";
-                    }}
-                  >
+                  <button type="button" onclick={() => { assistantDraft = { task: "ask", text: `关于笔记中的这段内容：\n> ${selQuote}\n\n请进一步解释或举例说明：` }; selQuote = ""; selAnchor = null; episodeTab = "assistant"; }}>
                     问助教
                   </button>
                   <button type="button" onclick={createCardFromSelection}>转闪卡</button>
-                  <button
-                    type="button"
-                    onclick={async () => {
-                      const q = selQuote;
-                      const s = selStart;
-                      selQuote = "";
-                      await saveToAnnotation(`> ${s !== undefined ? `[${clock(s)}] ` : ""}${q}`);
-                    }}
-                  >
-                    加批注
-                  </button>
+                  <button type="button" onclick={startSelectionAnno}>加批注</button>
                 </div>
               {/if}
             {/if}
 
           {:else if episodeTab === "transcript"}
-            <input
-              id="transcript-file"
-              name="transcript-file"
-              class="transcript-file"
-              type="file"
-              accept=".txt,.srt,.vtt,text/plain"
-              style="display:none"
-              onchange={(e) => {
-                void importText(e.currentTarget.files?.[0]);
-                e.currentTarget.value = "";
-              }}
-            />
+            <input id="transcript-file" name="transcript-file" class="transcript-file" type="file" accept=".txt,.srt,.vtt,text/plain" style="display:none" onchange={(e) => { void importText(e.currentTarget.files?.[0]); e.currentTarget.value = ""; }} />
             <section class="transcript-card">
               <div class="transcript-head">
                 <div class="transcript-head-title">
@@ -1983,16 +1878,10 @@
                 <div class="toolbar">
                   {#if subtitleLanguages.length}
                     <select id="subtitle-lang" name="subtitle-lang" aria-label="字幕语言" bind:value={subtitleLanguage} onchange={() => fetchSubtitle(subtitleLanguage)}>
-                      {#each subtitleLanguages as item}
-                        <option value={item.id}>{item.name}{item.id.startsWith("ai-") ? " · AI" : ""}</option>
-                      {/each}
+                      {#each subtitleLanguages as item}<option value={item.id}>{item.name}{item.id.startsWith("ai-") ? " · AI" : ""}</option>{/each}
                     </select>
                   {/if}
-                  <button
-                    class={transcript ? "secondary btn-sm" : "primary btn-sm"}
-                    disabled={busy || isBusy(asrJob?.state)}
-                    onclick={startAsr}
-                  >
+                  <button class={transcript ? "secondary btn-sm" : "primary btn-sm"} disabled={busy || isBusy(asrJob?.state)} onclick={startAsr}>
                     {transcript ? "重新转写" : "提取音轨并转写"}
                   </button>
                   <details class="menu" use:clampMenu>
@@ -2002,15 +1891,9 @@
                       <button onclick={() => document.querySelector<HTMLInputElement>("#transcript-file")?.click()}>导入替换 (.txt/.srt/.vtt)</button>
                       {#if transcript}
                         <div class="menu-sep"></div>
-                        <button disabled={!sourceText} onclick={() => download(`${episode!.bvid}-p${episode!.page}.txt`, sourceText, "text/plain;charset=utf-8")}>
-                          导出纯文本 (.txt)
-                        </button>
-                        <button disabled={draftDirty || bulkEstimated || reviewCount > 0} onclick={() => exportCues("srt")}>
-                          导出字幕 (.srt)
-                        </button>
-                        <button disabled={draftDirty || bulkEstimated || reviewCount > 0} onclick={() => exportCues("vtt")}>
-                          导出字幕 (.vtt)
-                        </button>
+                        <button disabled={!sourceText} onclick={() => download(`${episode!.bvid}-p${episode!.page}.txt`, sourceText, "text/plain;charset=utf-8")}>导出纯文本 (.txt)</button>
+                        <button disabled={draftDirty || bulkEstimated || reviewCount > 0} onclick={() => exportCues("srt")}>导出字幕 (.srt)</button>
+                        <button disabled={draftDirty || bulkEstimated || reviewCount > 0} onclick={() => exportCues("vtt")}>导出字幕 (.vtt)</button>
                       {/if}
                     </div>
                   </details>
@@ -2018,16 +1901,7 @@
               </div>
 
               {#if asrJob}
-                <TranscriptionBar
-                  job={asrJob}
-                  dismissed={asrDismissed === `${asrJob.id}:${asrJob.updatedAt}`}
-                  onStop={cancelJob}
-                  onRetry={retryJob}
-                  onDismiss={() => {
-                    asrDismissed = `${asrJob!.id}:${asrJob!.updatedAt}`;
-                    try { localStorage.setItem("keji-note:asr-dismissed", asrDismissed); } catch {}
-                  }}
-                />
+                <TranscriptionBar job={asrJob} dismissed={asrDismissed === `${asrJob.id}:${asrJob.updatedAt}`} onStop={cancelJob} onRetry={retryJob} onDismiss={() => { asrDismissed = `${asrJob!.id}:${asrJob!.updatedAt}`; try { localStorage.setItem("keji-note:asr-dismissed", asrDismissed); } catch {} }} />
               {/if}
 
               {#if !transcript && !editorOpen}
@@ -2053,9 +1927,7 @@
                   <span class="spacer">{reviewCount ? `有 ${reviewCount} 条异常时间轴待校对。` : "每段包含时间轴，修改后点击确认保存。"}</span>
                   <button class="secondary btn-sm" disabled={busy} onclick={replayCueText}>回听光标所在字幕</button>
                   <button class="secondary btn-sm" type="button" onclick={toggleEditor}>收起</button>
-                  <button class="primary btn-sm" disabled={busy || (!draftDirty && !reviewCount && !bulkEstimated)} onclick={saveCueDraft}>
-                    确认校对并保存
-                  </button>
+                  <button class="primary btn-sm" disabled={busy || (!draftDirty && !reviewCount && !bulkEstimated)} onclick={saveCueDraft}>确认校对并保存</button>
                 </div>
               {:else}
                 {#if bulkEstimated}
@@ -2081,69 +1953,27 @@
                       {/if}
                       <div class="cue-body">
                         {#if editingCueIndex === idx}
-                          <input
-                            id="cue-edit-inline"
-                            name="cue-edit-inline"
-                            use:focusOnMount
-                            aria-label="编辑该句文字"
-                            bind:value={editingCueValue}
-                            onblur={() => commitCueEdit(idx)}
-                            onkeydown={(e) => {
-                              if (e.key === "Enter") commitCueEdit(idx);
-                              else if (e.key === "Escape") editingCueIndex = -1;
-                            }}
-                          />
+                          <input id="cue-edit-inline" name="cue-edit-inline" use:focusOnMount aria-label="编辑该句文字" bind:value={editingCueValue} onblur={() => commitCueEdit(idx)} onkeydown={(e) => { if (e.key === "Enter") commitCueEdit(idx); else if (e.key === "Escape") editingCueIndex = -1; }} />
                         {:else}
-                          <button
-                            class="cue-text"
-                            title="点击编辑此句文字"
-                            onclick={() => {
-                              editingCueIndex = idx;
-                              editingCueValue = seg.text;
-                            }}
-                          >
-                            {seg.text}
-                          </button>
+                          <button class="cue-text" title="点击编辑此句文字" onclick={() => { editingCueIndex = idx; editingCueValue = seg.text; }}>{seg.text}</button>
                         {/if}
                         {#if showRowWarn}
                           <span class="cue-warn">
                             {seg.review}
-                            <button class="ghost btn-sm" style="min-height:20px;padding:0 4px;font-size:11.5px" onclick={() => commitCueEdit(idx, true)}>
-                              确认无误
-                            </button>
+                            <button class="ghost btn-sm" style="min-height:20px;padding:0 4px;font-size:11.5px" onclick={() => commitCueEdit(idx, true)}>确认无误</button>
                           </span>
                         {/if}
                       </div>
                       <div class="cue-ops">
-                        <button
-                          class="ghost btn-sm muted"
-                          title="向助教追问该句"
-                          onclick={() => {
-                            assistantDraft = {
-                              task: "ask",
-                              text: `${seg.start !== undefined ? `[${clock(seg.start)}] ` : ""}「${seg.text}」这里请深入解释：`,
-                            };
-                            episodeTab = "assistant";
-                          }}
-                        >
-                          问助教
-                        </button>
-                        <button
-                          class="ghost btn-sm muted"
-                          title="将该句转为闪卡"
-                          onclick={() => draftCardModal(`请解释：${seg.text.slice(0, 60)}`, seg.text, seg.start)}
-                        >
-                          制卡
-                        </button>
+                        <button class="ghost btn-sm muted" title="向助教追问该句" onclick={() => { assistantDraft = { task: "ask", text: `${seg.start !== undefined ? `[${clock(seg.start)}] ` : ""}「${seg.text}」这里请深入解释：` }; episodeTab = "assistant"; }}>问助教</button>
+                        <button class="ghost btn-sm muted" title="将该句转为闪卡" onclick={() => draftCardModal(`请解释：${seg.text.slice(0, 60)}`, seg.text, seg.start)}>制卡</button>
                       </div>
                     </div>
                   {:else}
                     <p class="hint" style="padding:16px">没有匹配的字幕条目。</p>
                   {/each}
                 </div>
-                <div class="transcript-foot">
-                  <span>{draftDirty ? "正在保存修改…" : "点击左侧时间跳播；点击文字校对；悬停右侧可快捷问助教或制卡。"}</span>
-                </div>
+                <div class="transcript-foot"><span>{draftDirty ? "正在保存修改…" : "点击左侧时间跳播；点击文字校对；悬停右侧可快捷问助教或制卡。"}</span></div>
               {/if}
             </section>
 
@@ -2257,10 +2087,7 @@
 
           <div class="settings-section">
             {#if settingsGroup === "model"}
-              <div>
-                <h2>模型与生成</h2>
-                <p class="hint">配置 OpenAI 兼容模型接口、模型能力和分段生成参数。</p>
-              </div>
+              <div><h2>模型与生成</h2><p class="hint">配置 OpenAI 兼容模型接口、模型能力和分段生成参数。</p></div>
               <div class="panel fields">
                 {@render presetBar(modelPresets, "model")}
                 <label for="model-url">
@@ -2276,12 +2103,7 @@
                 <label for="model-mode">
                   模型能力
                   <select id="model-mode" name="model-mode" bind:value={settings.model.mode}>
-                    {#each [
-                      ["text", "仅文本（只读文字稿）"],
-                      ["image", "图文多模态（文字稿 + 关键帧截图）"],
-                      ["video", "视频画面（文字稿 + 视频画面，不含音轨）"],
-                      ["omni", "音视频全模态（免字幕直接理解画面与声音）"],
-                    ] as [v, l]}
+                    {#each [["text", "仅文本（只读文字稿）"], ["image", "图文多模态（文字稿 + 关键帧截图）"], ["video", "视频画面（文字稿 + 视频画面，不含音轨）"], ["omni", "音视频全模态（免字幕直接理解画面与声音）"]] as [v, l]}
                       <option value={v}>{l}</option>
                     {/each}
                   </select>
@@ -2290,18 +2112,14 @@
                   API Key
                   <div class="key-field">
                     <input id="model-key" name="model-key" type={reveal.model ? "text" : "password"} bind:value={settings.model.key} />
-                    <button type="button" class="icon-btn" aria-label="显示或隐藏 API Key" onclick={() => (reveal.model = !reveal.model)}>
-                      {@html icon("eye", 14)}
-                    </button>
+                    <button type="button" class="icon-btn" aria-label="显示或隐藏 API Key" onclick={() => (reveal.model = !reveal.model)}>{@html icon("eye", 14)}</button>
                   </div>
                   <small class="hint">仅保存在本机浏览器中，只在请求时发送给你配置的 API 服务。</small>
                 </label>
                 <label for="model-parallel">
                   笔记分段并行数
                   <select id="model-parallel" name="model-parallel" bind:value={settings.model.parallel}>
-                    {#each [[1, "1 段（顺序处理）"], [2, "2 段（推荐）"], [3, "3 段"], [4, "4 段"]] as [v, l]}
-                      <option value={v}>{l}</option>
-                    {/each}
+                    {#each [[1, "1 段（顺序处理）"], [2, "2 段（推荐）"], [3, "3 段"], [4, "4 段"]] as [v, l]}<option value={v}>{l}</option>{/each}
                   </select>
                   <small class="hint">长文字稿按可用上下文动态分段并行处理（最多 4 段），然后整合汇总。</small>
                 </label>
@@ -2327,10 +2145,7 @@
               </div>
 
             {:else if settingsGroup === "asr"}
-              <div>
-                <h2>语音转写</h2>
-                <p class="hint">没有字幕时可提取音轨通过 VAD 分段转写，支持 Whisper、音频 Chat 与 Ollama 原生 ASR。</p>
-              </div>
+              <div><h2>语音转写</h2><p class="hint">没有字幕时可提取音轨通过 VAD 分段转写，支持 Whisper、音频 Chat 与 Ollama 原生 ASR。</p></div>
               <div class="panel fields">
                 {@render presetBar(asrPresets, "asr")}
                 <label for="asr-url">
@@ -2352,9 +2167,7 @@
                   API Key
                   <div class="key-field">
                     <input id="asr-key" name="asr-key" type={reveal.asr ? "text" : "password"} bind:value={settings.asr.key} />
-                    <button type="button" class="icon-btn" aria-label="显示或隐藏 API Key" onclick={() => (reveal.asr = !reveal.asr)}>
-                      {@html icon("eye", 14)}
-                    </button>
+                    <button type="button" class="icon-btn" aria-label="显示或隐藏 API Key" onclick={() => (reveal.asr = !reveal.asr)}>{@html icon("eye", 14)}</button>
                   </div>
                   <small class="hint">可选；仅发送给你配置的转写服务。</small>
                 </label>
@@ -2362,10 +2175,7 @@
               </div>
 
             {:else if settingsGroup === "storage"}
-              <div>
-                <h2>同步与备份</h2>
-                <p class="hint">管理本机完整备份、WebDAV 云同步与媒体缓存。</p>
-              </div>
+              <div><h2>同步与备份</h2><p class="hint">管理本机完整备份、WebDAV 云同步与媒体缓存。</p></div>
               <div class="panel fields">
                 <h3>本机完整备份</h3>
                 <p class="hint" style="margin:0">导出包含笔记、闪卡、自测、对话与批注的 JSON；导入时按更新时间合并较新记录，并在导入前保存恢复点。</p>
@@ -2385,9 +2195,7 @@
                   WebDAV 密码或应用专用密码（可选）
                   <div class="key-field">
                     <input id="webdav-pass" name="webdav-pass" type={reveal.webdav ? "text" : "password"} bind:value={settings.webdav.password} />
-                    <button type="button" class="icon-btn" aria-label="显示或隐藏密码" onclick={() => (reveal.webdav = !reveal.webdav)}>
-                      {@html icon("eye", 14)}
-                    </button>
+                    <button type="button" class="icon-btn" aria-label="显示或隐藏密码" onclick={() => (reveal.webdav = !reveal.webdav)}>{@html icon("eye", 14)}</button>
                   </div>
                 </label>
                 <label class="check" for="webdav-auto"><input id="webdav-auto" name="webdav-auto" type="checkbox" bind:checked={settings.webdav.auto} />变更后自动同步</label>
@@ -2397,40 +2205,27 @@
                 <h3>媒体缓存</h3>
                 <strong>总计 {formatBytes(mediaStats.total)}</strong>
                 <div class="toolbar hint">
-                  <span>采样画面 {formatBytes(mediaStats.video)}</span>
-                  <span>视频片段 {formatBytes(mediaStats.clip)}</span>
-                  <span>音画合成 {formatBytes(mediaStats.combined)}</span>
-                  <span>音轨 {formatBytes(mediaStats.audio)}</span>
+                  <span>采样画面 {formatBytes(mediaStats.video)}</span><span>视频片段 {formatBytes(mediaStats.clip)}</span>
+                  <span>音画合成 {formatBytes(mediaStats.combined)}</span><span>音轨 {formatBytes(mediaStats.audio)}</span>
                 </div>
                 <p class="hint" style="margin:0">已缓存 {mediaEpisodeCount} 个分集；不会影响文字稿、笔记与图片。</p>
-                <div class="actions">
-                  <button class="secondary btn-sm" disabled={busy || !mediaAssets.length} onclick={clearMediaCache}>清理全部媒体缓存</button>
-                </div>
+                <div class="actions"><button class="secondary btn-sm" disabled={busy || !mediaAssets.length} onclick={clearMediaCache}>清理全部媒体缓存</button></div>
               </div>
               <details class="panel" style="margin:0">
                 <summary style="cursor:pointer;font-weight:500">已授权域名与隐私</summary>
                 <p class="hint" style="margin:8px 0 0">笔记和设置保存在本机；只有已授权的模型、ASR 与 WebDAV 服务会收到对应请求。</p>
                 <div class="origin-list">
-                  {#each authorizedOrigins as origin}
-                    <code class="origin-chip">{origin}</code>
-                  {:else}
-                    <small class="hint">暂未授权第三方服务域名；保存或测试配置时将请求对应权限。</small>
-                  {/each}
+                  {#each authorizedOrigins as origin}<code class="origin-chip">{origin}</code>{:else}<small class="hint">暂未授权第三方服务域名；保存或测试配置时将请求对应权限。</small>{/each}
                 </div>
               </details>
 
             {:else}
-              <div>
-                <h2>外观与学习</h2>
-                <p class="hint">自定义明暗主题、FSRS 间隔重复记忆参数与键盘快捷键。</p>
-              </div>
+              <div><h2>外观与学习</h2><p class="hint">自定义明暗主题、FSRS 间隔重复记忆参数与键盘快捷键。</p></div>
               <div class="panel fields">
                 <label for="theme-select">
                   界面主题（切换立即生效）
                   <select id="theme-select" name="theme-select" value={theme} onchange={(e) => applyTheme(e.currentTarget.value as Theme)}>
-                    {#each [["auto", "跟随系统"], ["light", "浅色模式"], ["dark", "深色模式"]] as [v, l]}
-                      <option value={v}>{l}</option>
-                    {/each}
+                    {#each [["auto", "跟随系统"], ["light", "浅色模式"], ["dark", "深色模式"]] as [v, l]}<option value={v}>{l}</option>{/each}
                   </select>
                 </label>
               </div>
@@ -2439,9 +2234,7 @@
                 <label for="study-retention">
                   目标记忆保持率
                   <select id="study-retention" name="study-retention" bind:value={settings.study.retention}>
-                    {#each [[0.85, "85%（轻松，复习间隔较长）"], [0.9, "90%（均衡推荐）"], [0.95, "95%（考前强化，复习更密）"]] as [v, l]}
-                      <option value={v}>{l}</option>
-                    {/each}
+                    {#each [[0.85, "85%（轻松，复习间隔较长）"], [0.9, "90%（均衡推荐）"], [0.95, "95%（考前强化，复习更密）"]] as [v, l]}<option value={v}>{l}</option>{/each}
                   </select>
                 </label>
                 <label for="study-limit">
@@ -2456,19 +2249,13 @@
                     {#each [10, 20, 30, 50] as n}<option value={n}>{n} 张{n === 20 ? "（推荐）" : ""}</option>{/each}
                   </select>
                 </label>
-                <label class="check" for="study-recall">
-                  <input id="study-recall" name="study-recall" type="checkbox" bind:checked={settings.study.activeRecall} />默认先写回忆要点再翻面
-                </label>
+                <label class="check" for="study-recall"><input id="study-recall" name="study-recall" type="checkbox" bind:checked={settings.study.activeRecall} />默认先写回忆要点再翻面</label>
               </div>
               <div class="panel fields">
                 <h3>键盘快捷键</h3>
                 <p class="hint" style="margin:0">工作区：<code>Alt+Shift+K</code> · 保存笔记：<code>Ctrl/Cmd+S</code> · 发送助教：<code>Ctrl/Cmd+Enter</code></p>
                 <p class="hint" style="margin:0">复习闪卡：<code>Space</code> 翻面 · <code>1–4</code> 评分 · <code>Ctrl/Cmd+Z</code> 撤销上一步</p>
-                <div>
-                  <button class="ghost btn-sm" type="button" onclick={() => void browser.tabs.create({ url: "chrome://extensions/shortcuts" })}>
-                    更改浏览器全局快捷键 {@html icon("external", 13)}
-                  </button>
-                </div>
+                <div><button class="ghost btn-sm" type="button" onclick={() => void browser.tabs.create({ url: "chrome://extensions/shortcuts" })}>更改浏览器全局快捷键 {@html icon("external", 13)}</button></div>
               </div>
             {/if}
 
