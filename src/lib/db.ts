@@ -1,5 +1,5 @@
 import Dexie, { type EntityTable } from "dexie";
-import type { Episode, Job, Note, Quiz, Review, StudyCard, Transcript, Workspace } from "./types";
+import type { ChatThread, Episode, Job, Note, Quiz, Review, StudyCard, Transcript, Workspace } from "./types";
 
 export type Revision = { id: string; noteId: string; title: string; markdown: string; createdAt: number };
 export type Asset = { id: string; blob: Blob; mime: string; digest: string; episodeId?: string; mediaType?: "audio" | "video" | "clip" | "combined" };
@@ -15,10 +15,11 @@ export const db = new Dexie("keji-note") as Dexie & {
   episodes: EntityTable<Episode, "id">; workspaces: EntityTable<Workspace, "id">; transcripts: EntityTable<Transcript, "id">;
   notes: EntityTable<Note, "id">; revisions: EntityTable<Revision, "id">; quizzes: EntityTable<Quiz, "id">;
   cards: EntityTable<StudyCard, "id">; reviews: EntityTable<Review, "id">; assets: EntityTable<Asset, "id">;
-  jobs: EntityTable<Job, "id">; sync: EntityTable<SyncState, "id">;
+  jobs: EntityTable<Job, "id">; sync: EntityTable<SyncState, "id">; chats: EntityTable<ChatThread, "id">;
 };
 
 db.version(1).stores(STORES);
+db.version(2).stores({ ...STORES, chats: "id,episodeId,updatedAt" });
 
 db.on("ready", async (vipDb) => {
   if (!(await Dexie.exists("bbbnote"))) return;
@@ -49,25 +50,38 @@ export async function saveNote(note: Note, expectedRevision: number, jobId?: str
   });
 }
 
-export function createJob(fields: Pick<Job, "kind"> & Partial<Job>): Job {
-  const now = Date.now();
-  return { id: crypto.randomUUID(), state: "queued", stage: "排队中", completed: 0, total: 0, createdAt: now, updatedAt: now, ...fields };
+export function createJob(fields: Pick<Job, "kind"> & Partial<Job>, now = Date.now()): Job {
+  return {
+    id: crypto.randomUUID(),
+    state: "queued",
+    stage: "排队中",
+    completed: 0,
+    total: 0,
+    createdAt: now,
+    updatedAt: now,
+    ...fields,
+  };
 }
 
 export async function pruneWorkspaces(keep = 20): Promise<void> {
   const all = await db.workspaces.toArray();
   if (all.length <= keep) return;
-  await db.workspaces.bulkDelete(all.sort((a, b) => b.createdAt - a.createdAt).slice(keep).map((item) => item.id));
+  const expired = all.sort((a, b) => b.createdAt - a.createdAt).slice(keep).map((i) => i.id);
+  await db.workspaces.bulkDelete(expired);
 }
 
 export async function interruptJobs(): Promise<void> {
   const pending = await db.jobs.where("state").anyOf("running", "queued").toArray();
   if (!pending.length) return;
+  const noteIds = pending.map((j) => j.noteId).filter((id): id is string => !!id);
   await db.transaction("rw", db.jobs, db.notes, async () => {
-    await db.jobs.bulkPut(pending.map((job) => ({ ...job, state: "interrupted" as const, stage: "浏览器上次退出时中断，请重试。" })));
-    for (const id of pending.map((job) => job.noteId).filter((id): id is string => !!id)) {
-      const note = await db.notes.get(id);
-      await db.notes.update(id, { state: note?.markdown ? "done" : "interrupted", updatedAt: Date.now() });
+    await db.jobs.bulkPut(
+      pending.map((j) => ({ ...j, state: "interrupted" as const, stage: "浏览器上次退出时中断，请重试。" })),
+    );
+    for (const note of await db.notes.bulkGet(noteIds)) {
+      if (note) {
+        await db.notes.update(note.id, { state: note.markdown ? "done" : "interrupted", updatedAt: Date.now() });
+      }
     }
   });
 }

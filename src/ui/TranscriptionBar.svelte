@@ -1,18 +1,20 @@
 <script lang="ts">
   import { icon } from "./icons";
+  import { langName } from "../lib/subtitles";
   import type { Job } from "../lib/types";
   export let job: Job;
   export let dismissed: boolean;
   export let onStop: (job: Job) => void;
   export let onRetry: (job: Job) => void;
   export let onDismiss: () => void;
+  const localize = (s: string) => s.replace(/检测语言[：:]\s*([A-Za-z]+)/g, (_, l) => `检测语言：${langName(l)}`);
   $: running = job.state === "running" || job.state === "queued";
   $: stopping = job.phase === "正在停止";
   $: outcome = job.state === "done" ? "done" : job.state === "cancelled" ? "cancelled" : "error";
   $: retry = ["partial", "failed", "interrupted"].includes(job.state);
-  $: summary = job.state === "done"
+  $: summary = localize(job.state === "done"
     ? job.stage.replace(/^已识别\s*[\d,]+\s*个片段\s*·\s*[\d,]+\s*字[，,]?\s*/, "") || "已更新至文字稿"
-    : job.stage;
+    : job.stage);
 </script>
 
 {#if running}

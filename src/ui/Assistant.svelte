@@ -1,211 +1,462 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { icon } from "./icons";
   import { chat, type ChatTurn, type Content } from "../lib/model";
   import { getModelConfig } from "../lib/settings";
-  import { saveNote } from "../lib/db";
+  import { db, saveNote } from "../lib/db";
   import { keyframes, mediaClip } from "../lib/media";
-  import { clock } from "../lib/subtitles";
-  import type { Episode, Mode, Note, Transcript } from "../lib/types";
+  import { clock, inlineStamp, parseClock } from "../lib/subtitles";
+  import type { ChatMessage, Episode, Mode, Note, Transcript } from "../lib/types";
 
-  type Msg = { role: "user" | "assistant"; text: string };
   type DiffLine = { kind: "ctx" | "add" | "del"; text: string };
+  type Draft = { task: "ask" | "feynman" | "revise"; text: string; auto?: boolean } | null;
 
   export let note: Note | undefined;
   export let transcript: Transcript | undefined;
   export let episode: Episode;
   export let modelMode: Mode = "text";
+  export let noteKindLabel = "笔记";
+  export let headings: string[] = [];
+  export let siblingNotes: { episodeId: string; label: string; markdown: string }[] = [];
+  export let draft: Draft = null;
   export let renderMarkdown: (text: string) => string;
   export let onNotify: (text: string) => void;
   export let onTimeLink: (node: HTMLElement) => { destroy: () => void };
   export let onSyncTime: () => Promise<number | undefined>;
+  export let onSaveAnnotation: (text: string) => Promise<void> | void;
+  export let onDraftCard: (front: string, back: string, start?: number) => Promise<void>;
   export let task: "ask" | "feynman" | "revise" = "ask";
 
-  const modeLabels: Record<Mode, string> = { text: "仅文本", image: "图文多模态", video: "视频画面", omni: "音视频全模态" };
   const placeholders: Record<typeof task, string> = {
-    ask: "输入课程相关问题，例如：这段代码为什么需要这样配置？",
-    feynman: "用自己的话复述本节核心内容，AI 会指出准确与遗漏之处并追问检验…",
-    revise: "说明修订要求，例如：补充关键步骤对比表、精简重复表述…",
+    ask: "输入课程问题，或引用具体时间点，例如：25:15 处为什么这样设计？",
+    feynman: "用自己的话讲清「是什么 → 为什么 → 举一例」，或回答助教的追问…",
+    revise: "说明修订要求，例如：补充关键对比表、压缩冗长段落…",
   };
   const modeRank: Record<Mode, number> = { text: 0, image: 1, video: 2, omni: 3 };
 
-  let mode: Mode = modelMode;
-  let mediaStart = 0;
-  let timeInput = "0:00";
-  let input = "", candidate = "";
-  let threads: Record<"ask" | "feynman", Msg[]> = { ask: [], feynman: [] };
-  let reviseTab: "diff" | "preview" = "diff";
-  let busy = false;
-  let controller: AbortController | undefined;
+  let mode: Mode = "text", mediaStart = 0, timeInput = "0:00", input = "", candidate = "", busy = false;
+  let socratic = false, topicOffset = 0, linkedIds: string[] = [];
+  let threads: Record<"ask" | "feynman", ChatMessage[]> = { ask: [], feynman: [] };
+  let reviseTab: "diff" | "preview" = "preview", controller: AbortController | undefined;
 
-  $: storageKey = `keji-note:chat:${episode.id}`;
+  function selectExcerpt(tr: Transcript | undefined, query: string, focusSec: number | undefined, maxChars = 12000): string {
+    if (!tr?.segments.length) return "暂无";
+    const lines = tr.segments.map((s) => `${s.start !== undefined ? `${inlineStamp(s.start)} ` : ""}${s.text}`);
+    const full = lines.join("\n");
+    if (full.length <= maxChars) return full;
+    const tokens = [...new Set([...(query.toLowerCase().match(/[a-z0-9_]{2,}/g) || []), ...(query.match(/[\p{Script=Han}]{2,}/gu) || []).flatMap((w) => Array.from({ length: Math.max(1, w.length - 1) }, (_, i) => w.slice(i, i + 2)))])];
+    const picked = new Set<number>();
+    const addWin = (c: number, r: number) => { for (let i = Math.max(0, c - r); i <= Math.min(lines.length - 1, c + r); i++) picked.add(i); };
+    const scores = tr.segments.map((s, idx) => ({
+      idx,
+      score: tokens.reduce((acc, t) => acc + (s.text.toLowerCase().includes(t) ? 3 : 0), 0) + (focusSec !== undefined && s.start !== undefined ? Math.max(0, 6 - Math.abs(s.start - focusSec) / 25) : 0),
+    })).sort((a, b) => b.score - a.score);
+    for (const hit of scores.slice(0, 8)) if (hit.score > 0) addWin(hit.idx, 6);
+    addWin(0, 12); addWin(Math.floor(lines.length / 2), 10); addWin(Math.max(0, lines.length - 12), 10);
+    let out = "", prev = -1;
+    for (const idx of [...picked].sort((a, b) => a - b)) {
+      const line = `${prev >= 0 && idx > prev + 1 ? "...\n" : ""}${lines[idx]}\n`;
+      if (out.length + line.length > maxChars) break;
+      out += line; prev = idx;
+    }
+    return out.trim() || full.slice(0, maxChars);
+  }
+
+  function topicState(topic: string, msgs: ChatMessage[]): "mastered" | "practiced" | "" {
+    const key = topic.replace(/^\d+[.\s]+/, "").slice(0, 6);
+    let st: "mastered" | "practiced" | "" = "", active = false;
+    for (const m of msgs) {
+      if (m.role === "user") {
+        if (m.text.includes(key)) { active = true; st ||= "practiced"; }
+        else if (/^关于「/.test(m.text)) active = false;
+      } else if (active && /掌握判定[\s*：:]*已掌握/.test(m.text)) return "mastered";
+    }
+    return st;
+  }
   $: maxMediaStart = Math.max(0, Math.floor(episode.duration - 30));
-  $: modeMismatch = modeRank[mode] > modeRank[modelMode];
   $: reviseBlocked = task === "revise" && !note?.markdown.trim();
   $: currentMsgs = task === "revise" ? [] : threads[task];
+  $: allFeynmanPool = headings.filter((h) => !/学习目标|知识主线|易混.*速查/.test(h));
+  $: feynmanTopics = allFeynmanPool.length <= 4
+    ? (allFeynmanPool.length ? allFeynmanPool : [episode.title])
+    : Array.from(
+        { length: 4 },
+        (_, i) => allFeynmanPool[(Math.floor((i * allFeynmanPool.length) / 4) + topicOffset) % allFeynmanPool.length]!,
+      );
+  $: masteredTopics = feynmanTopics.filter((t) => topicState(t, threads.feynman) === "mastered").length;
+  $: practicedTopics = feynmanTopics.filter((t) => topicState(t, threads.feynman) === "practiced").length;
+  $: askStarters = [
+    ...(allFeynmanPool[0] ? [`讲清「${allFeynmanPool[0].replace(/^\d+[.\s]+/, "")}」的核心原理与常见误区`] : []),
+    ...(allFeynmanPool[1] ? [`结合实例说明「${allFeynmanPool[1].replace(/^\d+[.\s]+/, "")}」如何应用？`] : []),
+    "本讲最容易混淆的概念和关键边界有哪些？",
+  ].slice(0, 3);
+  $: if (modeRank[mode] > modeRank[modelMode]) mode = modelMode;
   $: diffLines = candidate && note?.markdown ? lineDiff(note.markdown, candidate) : [];
+  $: if (draft) void consumeDraft(draft);
 
-  onMount(() => {
-    try {
-      const parsed = JSON.parse(sessionStorage.getItem(storageKey) || "null") as Partial<typeof threads> | null;
-      if (parsed) threads = { ask: parsed.ask || [], feynman: parsed.feynman || [] };
-    } catch {}
+  onMount(async () => {
+    const [askRow, feynmanRow] = await db.chats.bulkGet([`${episode.id}:ask`, `${episode.id}:feynman`]);
+    threads = { ask: askRow?.messages || [], feynman: feynmanRow?.messages || [] };
   });
 
-  const saveThreads = () => { try { sessionStorage.setItem(storageKey, JSON.stringify(threads)); } catch {} };
-
-  function setMediaTime(seconds: number) {
-    mediaStart = Math.max(0, Math.min(maxMediaStart, Math.floor(seconds)));
-    timeInput = clock(mediaStart);
+  async function consumeDraft(d: NonNullable<Draft>) {
+    task = d.task; input = d.text; draft = null; await tick();
+    if (d.auto && !busy) void submit();
+    else document.querySelector<HTMLTextAreaElement>("#assistant-input")?.focus();
   }
 
-  function applyTimeInput() {
-    const parts = timeInput.trim().split(":").map(Number);
-    if (parts.some((n) => !Number.isFinite(n) || n < 0) || parts.length > 3) timeInput = clock(mediaStart);
-    else setMediaTime(parts.reduce((acc, n) => acc * 60 + n, 0));
-  }
-
-  async function syncPlayback() {
-    const sec = await onSyncTime();
-    if (sec === undefined) onNotify("未找到正在播放当前分集的 B 站标签页。");
-    else setMediaTime(sec);
-  }
+  const saveThread = (t: "ask" | "feynman") =>
+    void db.chats.put({ id: `${episode.id}:${t}`, episodeId: episode.id, task: t, messages: threads[t], updatedAt: Date.now() });
+  const setMediaTime = (seconds: number) => { mediaStart = Math.max(0, Math.min(maxMediaStart, Math.floor(seconds))); timeInput = clock(mediaStart); };
+  const applyTimeInput = () => { const sec = parseClock(timeInput); if (sec === undefined) timeInput = clock(mediaStart); else setMediaTime(sec); };
+  async function syncPlayback() { const sec = await onSyncTime(); if (sec === undefined) onNotify("未找到正在播放当前分集的 B 站标签页。"); else setMediaTime(sec); }
 
   function lineDiff(before: string, after: string): DiffLine[] {
     const a = before.split("\n").slice(0, 260), b = after.split("\n").slice(0, 260);
     const dp = Array.from({ length: a.length + 1 }, () => new Int32Array(b.length + 1));
     for (let i = a.length - 1; i >= 0; i--)
-      for (let j = b.length - 1; j >= 0; j--)
-        dp[i]![j] = a[i] === b[j] ? 1 + dp[i + 1]![j + 1]! : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+      for (let j = b.length - 1; j >= 0; j--) dp[i]![j] = a[i] === b[j] ? 1 + dp[i + 1]![j + 1]! : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
     const out: DiffLine[] = [];
-    let i = 0, j = 0;
-    while (i < a.length && j < b.length) {
-      if (a[i] === b[j]) { out.push({ kind: "ctx", text: `  ${a[i++]}` }); j++; }
-      else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) out.push({ kind: "del", text: `- ${a[i++]}` });
+    for (let i = 0, j = 0; i < a.length || j < b.length;) {
+      if (i < a.length && j < b.length && a[i] === b[j]) { out.push({ kind: "ctx", text: `  ${a[i++]}` }); j++; }
+      else if (i < a.length && (j >= b.length || dp[i + 1]![j]! >= dp[i]![j + 1]!)) out.push({ kind: "del", text: `- ${a[i++]}` });
       else out.push({ kind: "add", text: `+ ${b[j++]}` });
     }
-    while (i < a.length) out.push({ kind: "del", text: `- ${a[i++]}` });
-    while (j < b.length) out.push({ kind: "add", text: `+ ${b[j++]}` });
     return out;
   }
 
   async function submit() {
     const promptText = input.trim();
+    const activeTask = task;
+    const activeMode = activeTask === "feynman" ? "text" : mode;
     if (!promptText || reviseBlocked) return;
     controller?.abort();
     controller = new AbortController();
     const { signal } = controller;
     busy = true;
-    if (task === "revise") candidate = "";
+    input = "";
+    if (activeTask === "revise") {
+      candidate = "";
+      reviseTab = "preview";
+    }
+    const prior = activeTask === "revise" ? [] : threads[activeTask].slice(-10);
+    if (activeTask !== "revise") {
+      threads = {
+        ...threads,
+        [activeTask]: [...threads[activeTask], { role: "user", text: promptText }, { role: "assistant", text: "" }],
+      };
+    }
     try {
       const config = await getModelConfig();
-      const source = `笔记：\n${note?.markdown || "暂无"}\n文字稿：\n${transcript?.segments.map((i) => i.text).join("\n").slice(0, 14000) || "暂无"}`;
-      const instruction = task === "ask"
-        ? "根据当前课程素材回答问题。缺少依据时直接说明。"
-        : task === "feynman"
-          ? "学生会复述所学内容。指出准确之处、误解和应补充的关键点，并提出一个检验理解的问题；若学生回答你的追问，请继续点评并深化。"
-          : "根据用户要求修订笔记。保留正确内容和有依据的时间点。只输出修订后的 Markdown。";
-
+      const stamp = promptText.match(/\d+:\d{2}(?::\d{2})?/)?.[0];
+      const focusSec = activeMode !== "text" ? mediaStart : stamp ? parseClock(stamp) : undefined;
+      const excerpt = selectExcerpt(transcript, promptText, focusSec);
+      const crossCtx = activeTask === "ask" && linkedIds.length
+        ? `\n跨讲参考：\n${siblingNotes
+            .filter((n) => linkedIds.includes(n.episodeId))
+            .map((n) => `[${n.label}]\n${n.markdown.slice(0, 1800)}`)
+            .join("\n\n")}`
+        : "";
+      const noteText = (activeTask === "revise" ? note?.markdown : note?.markdown.slice(0, 12000)) || "暂无";
+      const source = `笔记（${noteKindLabel}）：\n${noteText}${crossCtx}\n文字稿参考：\n${excerpt}`;
+      const instruction = activeTask === "ask"
+        ? (socratic
+          ? "采用苏格拉底启发式教学：肯定已理解部分，指出 1 个卡点并给线索（引 [分:秒]），不要直接给完整结论，最后反问 1 步引导自己推导。"
+          : "根据当前课程素材回答问题，引用时间点使用 [分:秒]。缺少依据时直接说明。")
+        : activeTask === "feynman"
+          ? "学生正用费曼技巧闭卷复述。严格按以下小节点评：\n### 准确之处\n### 概念误区\n### 遗漏要点\n### 追问检验\n提出 1 个深化追问；末尾输出 **掌握判定**：已掌握 或 需补充再述。"
+          : "根据修订要求修改【原笔记】。保留正确内容和有依据的时间点；严禁输出任何标签、说明文字或【参考文字稿】原文，直接输出完整修订后的纯笔记 Markdown。";
       let lastContent: Content = promptText;
-      if (mode !== "text") {
-        const start = Math.min(mediaStart, maxMediaStart), end = Math.min(episode.duration, start + 30);
+      if (activeMode !== "text") {
+        const start = Math.min(mediaStart, maxMediaStart);
+        const end = Math.min(episode.duration, start + 30);
         const desc = `${promptText}\n（请结合 ${clock(start)}–${clock(end)} 的素材。）`;
-        lastContent = mode === "image"
-          ? [{ type: "text", text: desc }, ...(await keyframes(episode, [start + 5, start + 15, start + 25])).map((url) => ({ type: "image_url" as const, image_url: { url } }))]
-          : [{ type: "text", text: desc }, { type: "video_url", video_url: { url: await mediaClip(episode, start, end, mode === "omni"), fps: 1 } }];
+        if (activeMode === "image") {
+          const urls = await keyframes(episode, [start + 5, start + 15, start + 25]);
+          lastContent = [{ type: "text", text: desc }, ...urls.map((url) => ({ type: "image_url" as const, image_url: { url } }))];
+        } else {
+          const videoUrl = await mediaClip(episode, start, end, activeMode === "omni");
+          lastContent = [{ type: "text", text: desc }, { type: "video_url", video_url: { url: videoUrl, fps: 1 } }];
+        }
       }
-
-      const withSource = (c: Content): Content => typeof c === "string" ? `${source}\n用户输入：${c}` : [{ type: "text", text: `${source}\n用户输入：` }, ...c];
-      let payload: Content | ChatTurn[] = withSource(lastContent);
-      if (task !== "revise") {
-        const prior = threads[task].slice(-10);
-        payload = [
-          ...prior.map((m, idx) => ({ role: m.role, content: idx === 0 ? `${source}\n用户输入：${m.text}` : m.text })),
-          { role: "user", content: prior.length === 0 ? withSource(lastContent) : lastContent },
+      const prepend = (p: string, c: Content): Content =>
+        typeof c === "string" ? `${p}${c}` : [{ type: "text", text: p }, ...c];
+      const payload: Content | ChatTurn[] = activeTask === "revise"
+        ? prepend(
+          `任务：${instruction}\n\n【原笔记】\n${note?.markdown || ""}\n\n【参考文字稿（仅供核对事实，禁止输出）】\n${excerpt.slice(0, 6000)}\n\n【修订要求】：`,
+          lastContent,
+        )
+        : [
+          ...prior.map((m, i) => ({ role: m.role, content: i === 0 ? `${source}\n要求：${instruction}\n用户输入：${m.text}` : m.text })),
+          { role: "user", content: prepend(`${prior.length === 0 ? `${source}\n` : ""}要求：${instruction}\n用户输入：`, lastContent) },
         ];
+      const sysPrompt = `${instruction}不要编造来源。${activeMode === "omni" ? "以视频中的画面和声音为依据；文字稿可能为空。" : ""}`;
+      const result = await chat(config, sysPrompt, payload, signal, (partial) => {
+        if (activeTask === "revise") {
+          candidate = partial;
+        } else {
+          threads = {
+            ...threads,
+            [activeTask]: threads[activeTask].map((m, i, a) => (i === a.length - 1 ? { ...m, text: partial } : m)),
+          };
+        }
+      });
+      if (activeTask === "revise") {
+        candidate = result;
+        reviseTab = "diff";
+      } else {
+        threads = {
+          ...threads,
+          [activeTask]: threads[activeTask].map((m, i, a) => (i === a.length - 1 ? { ...m, text: result } : m)),
+        };
+        saveThread(activeTask);
       }
+    } catch (cause) {
+      if (activeTask !== "revise") {
+        const list = threads[activeTask];
+        if (!list.at(-1)?.text) {
+          threads = { ...threads, [activeTask]: list.slice(0, -2) };
+          input = promptText;
+        } else {
+          saveThread(activeTask);
+        }
+      }
+      onNotify(signal.aborted ? "已停止回答。" : cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      busy = false;
+    }
+  }
 
-      const result = await chat(
-        config,
-        `${instruction}不要编造来源。${mode === "omni" ? "以视频中的画面和声音为依据；文字稿可能为空。" : ""}`,
-        payload,
-        signal,
-      );
-      if (task === "revise") { candidate = result; reviseTab = "diff"; }
-      else {
-        threads = { ...threads, [task]: [...threads[task], { role: "user", text: promptText }, { role: "assistant", text: result }] };
-        saveThreads();
-        input = "";
-      }
-    } catch (cause) { onNotify(signal.aborted ? "已停止回答。" : cause instanceof Error ? cause.message : String(cause)); }
-    finally { busy = false; }
+  function draftCardFromMsg(idx: number) {
+    const rawQ = currentMsgs[idx - 1]?.text || episode.title;
+    const front = rawQ
+      .replace(/^关于「([^」]+)」，我的理解是：[\s\S]*/, "请解释：$1")
+      .replace(/^关于笔记中的这段内容：\s*>[^\n]*\n+/, "")
+      .slice(0, 80)
+      .trim();
+    const rawA = currentMsgs[idx]?.text || "";
+    const stamp = rawA.match(/\[(\d+:\d{2}(?::\d{2})?)\]/)?.[1];
+    const back = rawA
+      .replace(/^###\s*(?:准确之处|概念误区|遗漏要点|追问检验)\s*\n+/gm, "")
+      .replace(/\*\*掌握判定\*\*[：:].+$/gm, "")
+      .trim()
+      .slice(0, 320);
+    void onDraftCard(front || episode.title, back, stamp ? parseClock(stamp) : undefined);
   }
 
   async function apply() {
     if (!note || !candidate) return;
-    try {
-      await saveNote({ ...note, markdown: candidate }, note.revision);
-      onNotify("修订已应用；旧版本已保存。");
-      candidate = "";
-      input = "";
-    } catch (cause) { onNotify(cause instanceof Error ? cause.message : String(cause)); }
+    try { await saveNote({ ...note, markdown: candidate }, note.revision); onNotify("修订已应用；旧版本已保存。"); candidate = ""; input = ""; }
+    catch (cause) { onNotify(cause instanceof Error ? cause.message : String(cause)); }
   }
 </script>
 
 <div class="assistant-page">
   <div class="seg-tabs" role="tablist" aria-label="助教模式">
-    <button class:active={task === "ask"} onclick={() => (task = "ask")}>答疑</button>
-    <button class:active={task === "feynman"} onclick={() => (task = "feynman")}>费曼复述</button>
-    <button class:active={task === "revise"} onclick={() => (task = "revise")}>修订笔记</button>
+    {#each [["ask", "答疑"], ["feynman", "费曼复述"], ["revise", "修订笔记"]] as const as [id, label]}
+      <button type="button" role="tab" aria-selected={task === id} class:active={task === id} onclick={() => (task = id)}>{label}</button>
+    {/each}
   </div>
 
-  <div class="panel fields">
-    <label for="assistant-mode">
-      回答素材模式
-      <select id="assistant-mode" name="assistant-mode" bind:value={mode}>
-        <option value="text">文字稿</option><option value="image">文字稿＋关键帧</option>
-        <option value="video">文字稿＋无声视频</option><option value="omni">原始音视频（可无文字稿）</option>
-      </select>
-      {#if modeMismatch}<small class="danger">提示：当前设置中的模型能力为「{modeLabels[modelMode]}」，可能不支持此素材模式。</small>{/if}
-    </label>
-    {#if mode !== "text"}
-      <div class="fields">
-        <div class="toolbar">
-          <label for="assistant-time" style="flex:1 1 180px">
-            媒体起点（截取 30 秒，总长 {clock(episode.duration)}）
-            <input id="assistant-time" name="assistant-time" bind:value={timeInput} onblur={applyTimeInput} onchange={applyTimeInput} placeholder="mm:ss" />
-          </label>
-          <button type="button" class="secondary" style="align-self:end" onclick={syncPlayback}>{@html icon("play", 13)} 同步播放时间</button>
-        </div>
-        <input aria-label="媒体起点滑块" type="range" min="0" max={maxMediaStart} step="10" value={mediaStart} oninput={(e) => setMediaTime(Number(e.currentTarget.value))} />
+  {#if task === "feynman"}
+    <details class="panel feynman-bar" open={!currentMsgs.length}>
+      <summary style="cursor:pointer;font-weight:500">
+        <span>核心概念复述 · 已掌握 {masteredTopics}/{feynmanTopics.length}{practicedTopics ? ` · 已练 ${practicedTopics}` : ""}</span>
+        <span class="hint"> · 按「是什么 → 为什么 → 举一例」闭卷讲述</span>
+      </summary>
+      <div class="open-tabs-bar toolbar" style="margin:10px 0 0">
+        {#each feynmanTopics as topic}
+          {@const st = topicState(topic, threads.feynman)}
+          <button
+            type="button"
+            class="open-tab-chip"
+            class:is-mastered={st === "mastered"}
+            onclick={() => {
+              input = `关于「${topic}」，我的理解是：`;
+              document.querySelector<HTMLTextAreaElement>("#assistant-input")?.focus();
+            }}
+          >
+            {st === "mastered" ? "✓ " : st ? "◐ " : ""}{topic}
+          </button>
+        {/each}
+        {#if allFeynmanPool.length > 4}
+          <button
+            type="button"
+            class="ghost btn-sm"
+            onclick={() => (topicOffset = (topicOffset + 1) % allFeynmanPool.length)}
+          >
+            换一批
+          </button>
+        {/if}
       </div>
-    {/if}
-  </div>
+    </details>
+  {/if}
 
   {#if currentMsgs.length}
     <div class="chat-stream">
-      {#each currentMsgs as msg}
+      {#each currentMsgs as msg, idx}
         <section class="chat-msg {msg.role}">
           <div class="chat-role"><span>{msg.role === "user" ? "我的输入" : "助教回复"}</span></div>
-          {#if msg.role === "user"}<p style="margin:0;white-space:pre-wrap">{msg.text}</p>
-          {:else}<div class="preview" use:onTimeLink>{@html renderMarkdown(msg.text)}</div>{/if}
+          {#if msg.role === "user"}
+            <p style="margin:0;white-space:pre-wrap">{msg.text}</p>
+          {:else if msg.text}
+            <div class="preview" use:onTimeLink>{@html renderMarkdown(msg.text)}</div>
+          {:else}
+            <p class="hint" style="margin:0">正在思考并流式输出…</p>
+          {/if}
+          {#if msg.role === "assistant" && msg.text && !(busy && idx === currentMsgs.length - 1)}
+            <div class="toolbar" style="margin-top:8px">
+              <button
+                type="button"
+                class="ghost btn-sm muted"
+                onclick={() => navigator.clipboard.writeText(msg.text).then(() => onNotify("已复制回复。"))}
+              >
+                {@html icon("copy", 13)} 复制
+              </button>
+              <button type="button" class="ghost btn-sm muted" onclick={() => onSaveAnnotation(msg.text)}>
+                {@html icon("comment", 13)} 存入批注
+              </button>
+              <button type="button" class="ghost btn-sm muted" onclick={() => draftCardFromMsg(idx)}>
+                {@html icon("spark", 13)} 转为闪卡
+              </button>
+            </div>
+          {/if}
         </section>
       {/each}
     </div>
   {/if}
 
   <div class="panel fields">
-    {#if reviseBlocked}<p class="hint" style="margin:0">当前选中的笔记形式还没有正文内容，请先在「笔记」页生成或手动创建后再修订。</p>{/if}
+    {#if task === "revise"}
+      <p class="hint" style="margin:0">
+        当前修订目标：<strong>{noteKindLabel}</strong>{reviseBlocked ? "（暂无正文，请先在「笔记」页生成或手动创建）" : ""}
+      </p>
+    {/if}
+    {#if task === "ask" && !currentMsgs.length && askStarters.length}
+      <div class="toolbar">
+        <span class="hint">快捷提问：</span>
+        {#each askStarters as q}
+          <button
+            type="button"
+            class="open-tab-chip"
+            onclick={() => {
+              input = q;
+              document.querySelector<HTMLTextAreaElement>("#assistant-input")?.focus();
+            }}
+          >
+            {q}
+          </button>
+        {/each}
+      </div>
+    {/if}
+    {#if task === "ask" && siblingNotes.length}
+      <details class="nested-details">
+        <summary style="cursor:pointer;font-size:13px;font-weight:500">
+          关联同课其他讲（已选 {linkedIds.length} 讲）
+        </summary>
+        <div class="toolbar" style="margin-top:8px">
+          {#each siblingNotes as sib}
+            <label class="check" for={`assistant-sib-${sib.episodeId}`} style="font-size:12.5px">
+              <input
+                id={`assistant-sib-${sib.episodeId}`}
+                name="assistant-sib"
+                type="checkbox"
+                checked={linkedIds.includes(sib.episodeId)}
+                onchange={() => (linkedIds = linkedIds.includes(sib.episodeId) ? linkedIds.filter((id) => id !== sib.episodeId) : [...linkedIds, sib.episodeId])}
+              />
+              {sib.label}
+            </label>
+          {/each}
+        </div>
+      </details>
+    {/if}
     <form id="assistant-form" class="fields" onsubmit={(e) => { e.preventDefault(); void submit(); }}>
       <label for="assistant-input">
         {task === "ask" ? "你的问题" : task === "feynman" ? "用自己的话解释或回答追问" : "修订要求"}
-        <textarea id="assistant-input" name="assistant-input" rows="4" bind:value={input} placeholder={placeholders[task]} disabled={reviseBlocked}></textarea>
+        <textarea
+          id="assistant-input"
+          name="assistant-input"
+          rows="4"
+          bind:value={input}
+          placeholder={placeholders[task]}
+          disabled={reviseBlocked}
+        ></textarea>
       </label>
+      {#if task !== "feynman"}
+        <div class="toolbar">
+          <span class="hint">素材：</span>
+          <select
+            id="assistant-mode"
+            name="assistant-mode"
+            aria-label="回答素材模式"
+            bind:value={mode}
+            style="width:auto;min-height:var(--h-sm)"
+          >
+            {#each [["text", "文字稿"], ["image", "文字稿＋关键帧"], ["video", "文字稿＋无声视频"], ["omni", "原始音视频"]] as const as [v, l]}
+              <option value={v} disabled={modeRank[v] > modeRank[modelMode]}>
+                {l}{modeRank[v] > modeRank[modelMode] ? "（需更高模型能力）" : ""}
+              </option>
+            {/each}
+          </select>
+          {#if mode !== "text"}
+            <input
+              id="assistant-time"
+              name="assistant-time"
+              aria-label="媒体起点"
+              bind:value={timeInput}
+              onblur={applyTimeInput}
+              onchange={applyTimeInput}
+              placeholder="mm:ss"
+              style="width:76px;min-height:var(--h-sm)"
+            />
+            <button type="button" class="secondary btn-sm" onclick={syncPlayback}>
+              {@html icon("play", 13)} 同步时间
+            </button>
+            <span class="hint">30秒片段 / {clock(episode.duration)}</span>
+          {/if}
+          {#if task === "ask"}
+            <label class="check hint" for="assistant-socratic" style="font-size:12.5px">
+              <input id="assistant-socratic" name="assistant-socratic" type="checkbox" bind:checked={socratic} />
+              启发引导（苏格拉底）
+            </label>
+          {/if}
+        </div>
+        {#if mode !== "text"}
+          <input
+            id="assistant-media-range"
+            name="assistant-media-range"
+            aria-label="媒体起点滑块"
+            type="range"
+            min="0"
+            max={maxMediaStart}
+            step="10"
+            value={mediaStart}
+            oninput={(e) => setMediaTime(Number(e.currentTarget.value))}
+          />
+        {/if}
+      {/if}
       <div class="actions">
         <span class="spacer">Ctrl / Cmd + Enter 发送</span>
-        {#if currentMsgs.length}<button type="button" class="ghost muted btn-sm" onclick={() => { if (task !== "revise") { threads = { ...threads, [task]: [] }; saveThreads(); } }}>清空对话</button>{/if}
-        {#if busy}<button type="button" class="secondary" onclick={() => controller?.abort()}>停止</button>{/if}
-        <button class="primary" disabled={busy || !input.trim() || reviseBlocked}>{busy ? "处理中…" : currentMsgs.length ? "继续发送" : "提交"}</button>
+        {#if currentMsgs.length}
+          <button
+            type="button"
+            class="ghost muted btn-sm"
+            onclick={() => {
+              if (task !== "revise") {
+                threads = { ...threads, [task]: [] };
+                saveThread(task);
+              }
+            }}
+          >
+            清空对话
+          </button>
+        {/if}
+        {#if busy}
+          <button type="button" class="secondary" onclick={() => controller?.abort()}>停止</button>
+        {/if}
+        <button class="primary" disabled={busy || !input.trim() || reviseBlocked}>
+          {busy ? "生成中…" : currentMsgs.length ? "继续发送" : "提交"}
+        </button>
       </div>
     </form>
   </div>
@@ -220,11 +471,17 @@
         </div>
       </div>
       {#if reviseTab === "diff"}
-        <div class="diff-box" aria-label="Markdown 变更对比">{#each diffLines as line}<span class="diff-{line.kind}">{line.text}</span>{/each}</div>
-      {:else}<div class="preview" use:onTimeLink>{@html renderMarkdown(candidate)}</div>{/if}
+        <div class="diff-box" aria-label="Markdown 变更对比">
+          {#each diffLines as line}
+            <span class="diff-{line.kind}">{line.text}</span>
+          {/each}
+        </div>
+      {:else}
+        <div class="preview" use:onTimeLink>{@html renderMarkdown(candidate)}</div>
+      {/if}
       <div class="actions">
         <button type="button" class="secondary" onclick={() => (candidate = "")}>放弃</button>
-        <button type="button" class="primary" disabled={!note} onclick={apply}>应用到笔记</button>
+        <button type="button" class="primary" disabled={!note || busy} onclick={apply}>应用到笔记</button>
       </div>
     </section>
   {/if}

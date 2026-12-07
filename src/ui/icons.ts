@@ -10,6 +10,8 @@ const paths = {
   more: '<circle cx="3.5" cy="8" r="1" fill="currentColor"/><circle cx="8" cy="8" r="1" fill="currentColor"/><circle cx="12.5" cy="8" r="1" fill="currentColor"/>',
   close: '<path d="M4 4l8 8M12 4l-8 8"/>',
   edit: '<path d="M11 2.5l2.5 2.5L5 13.5H2.5V11z"/>',
+  comment: '<path d="M2.5 3.5h11v8H6.5L3 14v-2.5h-.5z"/>',
+  cards: '<rect x="2.5" y="4" width="9" height="9" rx="1.5"/><path d="M5.5 2.5h7A1.5 1.5 0 0 1 14 4v7"/>',
   copy: '<rect x="5" y="5" width="8" height="8.5" rx="1.5"/><path d="M3 10.5V3.5A1.5 1.5 0 0 1 4.5 2H11"/>',
   download: '<path d="M8 2.5v8M4.5 7.5L8 11l3.5-3.5M3 13.5h10"/>',
   star: '<path d="M8 2l1.8 3.6 4 .6-2.9 2.8.7 4-3.6-1.9-3.6 1.9.7-4-2.9-2.8 4-.6z"/>',
@@ -25,9 +27,13 @@ const paths = {
   plus: '<path d="M8 3v10M3 8h10"/>',
   tag: '<path d="M2.5 8.5V3.5h5l6 6-5 5z"/><circle cx="5.5" cy="6.5" r=".7" fill="currentColor"/>',
   toc: '<path d="M3 4h10M3 8h7M3 12h9"/>',
+  library: '<path d="M3 3v10M6.5 3v10M10 3.5l3 9.5M1.5 13h13"/>',
+  eye: '<path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8s-2.5 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>',
+  clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 4.8V8l2.2 1.5"/>',
+  up: '<path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/>',
+  spark: '<path d="M8 2l1.2 3.8L13 7l-3.8 1.2L8 12l-1.2-3.8L3 7l3.8-1.2z"/>',
 } as const;
 
 export type IconName = keyof typeof paths;
-
 export const icon = (name: IconName, size = 15) =>
   `<svg class="ico" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;

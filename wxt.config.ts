@@ -11,6 +11,7 @@ export default defineConfig({
     permissions: [
       "storage",
       "tabs",
+      "scripting",
       "sidePanel",
       "offscreen",
       "alarms",
