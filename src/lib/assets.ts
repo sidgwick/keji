@@ -7,11 +7,17 @@ export async function addImage(file: Blob): Promise<string> {
     throw new Error("只支持 PNG、JPEG、WebP 图片。");
   const bytes = await file.arrayBuffer();
   const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
-    .map((value) => value.toString(16).padStart(2, "0")).join("");
+    .map((value) => value.toString(16).padStart(2, "0"))
+    .join("");
   const existing = await db.assets.where("digest").equals(digest).first();
   if (existing) return existing.id;
   const id = crypto.randomUUID();
-  await db.assets.put({ id, blob: new Blob([bytes], { type: file.type }), mime: file.type, digest });
+  await db.assets.put({
+    id,
+    blob: new Blob([bytes], { type: file.type }),
+    mime: file.type,
+    digest,
+  });
   return id;
 }
 

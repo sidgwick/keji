@@ -47,12 +47,20 @@ function resolvePoint(nodes: TextSlice[], container: Node, offset: number): numb
   return nodes.length ? nodes[nodes.length - 1]!.end : null;
 }
 
-export function captureAnchor(root: HTMLElement, range: Range): { quote: string; prefix: string; suffix: string } | null {
+export function captureAnchor(
+  root: HTMLElement,
+  range: Range,
+): { quote: string; prefix: string; suffix: string } | null {
   const rawSel = range.toString().trim();
   if (rawSel.length < 2 || rawSel.length > 600) return null;
-  const elA = range.startContainer instanceof Element ? range.startContainer : range.startContainer.parentElement;
-  const elB = range.endContainer instanceof Element ? range.endContainer : range.endContainer.parentElement;
-  if (elA?.closest(SKIP_SEL) || elB?.closest(SKIP_SEL)) return { quote: rawSel, prefix: "", suffix: "" };
+  const elA =
+    range.startContainer instanceof Element
+      ? range.startContainer
+      : range.startContainer.parentElement;
+  const elB =
+    range.endContainer instanceof Element ? range.endContainer : range.endContainer.parentElement;
+  if (elA?.closest(SKIP_SEL) || elB?.closest(SKIP_SEL))
+    return { quote: rawSel, prefix: "", suffix: "" };
   const { nodes, fullText } = collectText(root);
   const a = resolvePoint(nodes, range.startContainer, range.startOffset);
   const b = resolvePoint(nodes, range.endContainer, range.endOffset);
@@ -64,34 +72,52 @@ export function captureAnchor(root: HTMLElement, range: Range): { quote: string;
   const e = Math.max(s, b - tail);
   const quote = fullText.slice(s, e);
   if (quote.length < 2) return { quote: rawSel, prefix: "", suffix: "" };
-  return { quote, prefix: fullText.slice(Math.max(0, s - 32), s), suffix: fullText.slice(e, e + 32) };
+  return {
+    quote,
+    prefix: fullText.slice(Math.max(0, s - 32), s),
+    suffix: fullText.slice(e, e + 32),
+  };
 }
 
-export function locateAnchor(fullText: string, anchor: Pick<NoteAnnotation, "quote" | "prefix" | "suffix">): [number, number] | null {
+export function locateAnchor(
+  fullText: string,
+  anchor: Pick<NoteAnnotation, "quote" | "prefix" | "suffix">,
+): [number, number] | null {
   const quote = anchor.quote;
   if (!quote) return null;
   const hits: number[] = [];
   for (let i = fullText.indexOf(quote); i >= 0; i = fullText.indexOf(quote, i + 1)) hits.push(i);
   if (!hits.length) return null;
   if (hits.length === 1) return [hits[0]!, hits[0]! + quote.length];
-  const pre = anchor.prefix || "", suf = anchor.suffix || "";
-  let best = hits[0]!, bestScore = -1;
+  const pre = anchor.prefix || "";
+  const suf = anchor.suffix || "";
+  let best = hits[0]!;
+  let bestScore = -1;
   for (const idx of hits) {
     let score = 0;
     for (let k = 1; k <= pre.length && idx - k >= 0; k++) {
-      if (pre[pre.length - k] === fullText[idx - k]) score++; else break;
+      if (pre[pre.length - k] === fullText[idx - k]) score++;
+      else break;
     }
     const end = idx + quote.length;
     for (let k = 0; k < suf.length && end + k < fullText.length; k++) {
-      if (suf[k] === fullText[end + k]) score++; else break;
+      if (suf[k] === fullText[end + k]) score++;
+      else break;
     }
-    if (score > bestScore) { bestScore = score; best = idx; }
+    if (score > bestScore) {
+      bestScore = score;
+      best = idx;
+    }
   }
   return [best, best + quote.length];
 }
 
 export function applyHighlights(
-  root: HTMLElement, annos: NoteAnnotation[], activeId: string, hoverId: string, showResolved = false,
+  root: HTMLElement,
+  annos: NoteAnnotation[],
+  activeId: string,
+  hoverId: string,
+  showResolved = false,
 ): { matched: Set<string>; tops: Record<string, number> } {
   for (const m of root.querySelectorAll("mark.anno-mark")) {
     const p = m.parentNode;
@@ -100,7 +126,8 @@ export function applyHighlights(
     p.removeChild(m);
     p.normalize();
   }
-  const matched = new Set<string>(), tops: Record<string, number> = {};
+  const matched = new Set<string>();
+  const tops: Record<string, number> = {};
   const { nodes, fullText } = collectText(root);
   const placed: { id: string; start: number; end: number; resolved: boolean }[] = [];
   for (const a of annos) {
@@ -145,7 +172,9 @@ export function applyHighlights(
 }
 
 export function layoutMarginCards(items: MarginItem[], gap = 10): Record<string, number> {
-  const anchored = items.filter((i) => i.anchorTop !== undefined).sort((a, b) => a.anchorTop! - b.anchorTop!);
+  const anchored = items
+    .filter((i) => i.anchorTop !== undefined)
+    .sort((a, b) => a.anchorTop! - b.anchorTop!);
   const detached = items.filter((i) => i.anchorTop === undefined);
   const result: Record<string, number> = {};
   let cursor = 0;

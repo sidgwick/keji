@@ -7,14 +7,18 @@
   export let onStop: (job: Job) => void;
   export let onRetry: (job: Job) => void;
   export let onDismiss: () => void;
-  const localize = (s: string) => s.replace(/检测语言[：:]\s*([A-Za-z]+)/g, (_, l) => `检测语言：${langName(l)}`);
+  const localize = (s: string) =>
+    s.replace(/检测语言[：:]\s*([A-Za-z]+)/g, (_, l) => `检测语言：${langName(l)}`);
   $: running = job.state === "running" || job.state === "queued";
   $: stopping = job.phase === "正在停止";
   $: outcome = job.state === "done" ? "done" : job.state === "cancelled" ? "cancelled" : "error";
   $: retry = ["partial", "failed", "interrupted"].includes(job.state);
-  $: summary = localize(job.state === "done"
-    ? job.stage.replace(/^已识别\s*[\d,]+\s*个片段\s*·\s*[\d,]+\s*字[，,]?\s*/, "") || "已更新至文字稿"
-    : job.stage);
+  $: summary = localize(
+    job.state === "done"
+      ? job.stage.replace(/^已识别\s*[\d,]+\s*个片段\s*·\s*[\d,]+\s*字[，,]?\s*/, "") ||
+          "已更新至文字稿"
+      : job.stage,
+  );
 </script>
 
 {#if running}
@@ -41,8 +45,12 @@
   <div class="asr-outcome" data-outcome={outcome} role="status">
     <div class="toolbar">
       <strong>{job.phase}</strong><span>{summary}</span>
-      {#if retry}<button class="ghost btn-sm" onclick={() => onRetry(job)}>重试未完成部分</button>{/if}
+      {#if retry}<button class="ghost btn-sm" onclick={() => onRetry(job)}>
+          重试未完成部分
+        </button>{/if}
     </div>
-    <button class="icon-btn" aria-label="关闭提示" title="关闭提示" onclick={onDismiss}>{@html icon("close", 14)}</button>
+    <button class="icon-btn" aria-label="关闭提示" title="关闭提示" onclick={onDismiss}>
+      {@html icon("close", 14)}
+    </button>
   </div>
 {/if}

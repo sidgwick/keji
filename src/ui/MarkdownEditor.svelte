@@ -5,7 +5,15 @@
   import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
   import { search, searchKeymap } from "@codemirror/search";
   import { EditorState } from "@codemirror/state";
-  import { drawSelection, EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers, placeholder as placeholderExt } from "@codemirror/view";
+  import {
+    drawSelection,
+    EditorView,
+    highlightActiveLine,
+    highlightActiveLineGutter,
+    keymap,
+    lineNumbers,
+    placeholder as placeholderExt,
+  } from "@codemirror/view";
   import { tags } from "@lezer/highlight";
 
   export let value = "";
@@ -25,7 +33,14 @@
     { tag: tags.strong, fontWeight: "700" },
     { tag: tags.emphasis, fontStyle: "italic" },
     { tag: tags.strikethrough, textDecoration: "line-through", color: "var(--text-muted)" },
-    { tag: tags.monospace, fontFamily: 'ui-monospace, "JetBrains Mono", monospace', backgroundColor: "var(--code-bg)", color: "var(--accent)", borderRadius: "3px", padding: "0 2px" },
+    {
+      tag: tags.monospace,
+      fontFamily: 'ui-monospace, "JetBrains Mono", monospace',
+      backgroundColor: "var(--code-bg)",
+      color: "var(--accent)",
+      borderRadius: "3px",
+      padding: "0 2px",
+    },
     { tag: [tags.link, tags.url], color: "var(--accent)", textDecoration: "underline" },
     { tag: tags.quote, color: "var(--text-muted)", fontStyle: "italic" },
     { tag: [tags.meta, tags.processingInstruction, tags.punctuation], color: "var(--text-muted)" },
@@ -35,17 +50,38 @@
   ]);
 
   const editorTheme = EditorView.theme({
-    "&": { height: "100%", fontSize: "14px", backgroundColor: "var(--surface)", color: "var(--text)" },
-    ".cm-scroller": { overflow: "auto", fontFamily: 'ui-monospace, "JetBrains Mono", monospace', lineHeight: "1.7" },
+    "&": {
+      height: "100%",
+      fontSize: "14px",
+      backgroundColor: "var(--surface)",
+      color: "var(--text)",
+    },
+    ".cm-scroller": {
+      overflow: "auto",
+      fontFamily: 'ui-monospace, "JetBrains Mono", monospace',
+      lineHeight: "1.7",
+    },
     ".cm-content": { padding: "14px 18px", caretColor: "var(--accent)" },
-    ".cm-gutters": { backgroundColor: "var(--surface-2)", color: "var(--text-muted)", borderRight: "1px solid var(--border)", userSelect: "none" },
+    ".cm-gutters": {
+      backgroundColor: "var(--surface-2)",
+      color: "var(--text-muted)",
+      borderRight: "1px solid var(--border)",
+      userSelect: "none",
+    },
     ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--accent) 7%, transparent)" },
-    ".cm-activeLineGutter": { backgroundColor: "color-mix(in srgb, var(--accent) 12%, transparent)", color: "var(--text)" },
-    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--accent) 22%, transparent)" },
+    ".cm-activeLineGutter": {
+      backgroundColor: "color-mix(in srgb, var(--accent) 12%, transparent)",
+      color: "var(--text)",
+    },
+    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": {
+      backgroundColor: "color-mix(in srgb, var(--accent) 22%, transparent)",
+    },
     "&.cm-focused": { outline: "none" },
   });
 
-  export function focus() { view?.focus(); }
+  export function focus() {
+    view?.focus();
+  }
 
   export function insertText(text: string) {
     if (!view) return;
@@ -57,8 +93,13 @@
 
   export function jumpToOffset(from: number, to = from) {
     if (!view) return;
-    const max = view.state.doc.length, a = Math.max(0, Math.min(from, max)), b = Math.max(a, Math.min(to, max));
-    view.dispatch({ selection: { anchor: a, head: b }, effects: EditorView.scrollIntoView(a, { y: "start", yMargin: 48 }) });
+    const max = view.state.doc.length;
+    const a = Math.max(0, Math.min(from, max));
+    const b = Math.max(a, Math.min(to, max));
+    view.dispatch({
+      selection: { anchor: a, head: b },
+      effects: EditorView.scrollIntoView(a, { y: "start", yMargin: 48 }),
+    });
     view.focus();
   }
 
@@ -67,11 +108,35 @@
       state: EditorState.create({
         doc: value,
         extensions: [
-          lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), drawSelection(),
-          history(), search(), markdownLang(), syntaxHighlighting(mdHighlight), editorTheme,
-          EditorView.lineWrapping, placeholderExt(placeholder),
-          keymap.of([{ key: "Mod-s", run: () => { onSave(); return true; } }, indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
-          EditorView.domEventHandlers({ paste: (e) => { onPasteImage(e); } }),
+          lineNumbers(),
+          highlightActiveLine(),
+          highlightActiveLineGutter(),
+          drawSelection(),
+          history(),
+          search(),
+          markdownLang(),
+          syntaxHighlighting(mdHighlight),
+          editorTheme,
+          EditorView.lineWrapping,
+          placeholderExt(placeholder),
+          keymap.of([
+            {
+              key: "Mod-s",
+              run: () => {
+                onSave();
+                return true;
+              },
+            },
+            indentWithTab,
+            ...defaultKeymap,
+            ...historyKeymap,
+            ...searchKeymap,
+          ]),
+          EditorView.domEventHandlers({
+            paste: (e) => {
+              onPasteImage(e);
+            },
+          }),
           EditorView.updateListener.of((u) => {
             if (!u.docChanged) return;
             internalSync = true;

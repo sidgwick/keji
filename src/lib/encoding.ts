@@ -6,6 +6,5 @@ export function encodeBase64(bytes: Uint8Array): string {
 }
 
 export function decodeBase64(value: string): ArrayBuffer {
-  return Uint8Array.from(atob(value), (char) => char.charCodeAt(0)).buffer as
-    ArrayBuffer;
+  return Uint8Array.from(atob(value), (char) => char.charCodeAt(0)).buffer as ArrayBuffer;
 }

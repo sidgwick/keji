@@ -6,7 +6,9 @@
     "dev": "wxt",
     "build": "wxt build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "format": "prettier --write \"src/**/*.{ts,svelte,css}\"",
+    "format:check": "prettier --check \"src/**/*.{ts,svelte,css}\""
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
@@ -29,6 +31,8 @@
     "@types/katex": "^0.16.8",
     "@wxt-dev/module-svelte": "2.0.5",
     "fake-indexeddb": "^6.2.8",
+    "prettier": "^3.10.2",
+    "prettier-plugin-svelte": "^4.2.0",
     "svelte": "5.59.2",
     "svelte-check": "4.4.4",
     "typescript": "5.9.3",
