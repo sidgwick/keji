@@ -2,6 +2,7 @@ import { db } from "./db";
 import { capture, importSnapshot, validateSnapshot, snapshotNames, type Snapshot } from "./backup";
 import type { WebdavConfig } from "./types";
 import { encodeBase64 } from "./encoding";
+import { isSecureUrl } from "./settings";
 
 const byId = (s: Snapshot | undefined, k: (typeof snapshotNames)[number]) =>
   new Map(((s?.[k] as { id: string }[]) || []).map((r) => [r.id, r]));
@@ -42,11 +43,7 @@ export async function syncWebdav(
 ): Promise<string> {
   if (!config.url) throw new Error("请先填写 WebDAV 文件地址。");
   const url = new URL(config.url);
-  if (
-    url.protocol !== "https:" &&
-    !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
-  )
-    throw new Error("WebDAV 地址必须使用 HTTPS；本机服务可使用 HTTP。");
+  if (!isSecureUrl(url)) throw new Error("WebDAV 地址必须使用 HTTPS；本机服务可使用 HTTP。");
   const headers = { Authorization: authorization(config) };
   const state = await db.sync.get("webdav");
   const knownConditional = state?.url === url.href ? state.conditional : undefined;

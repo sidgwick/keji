@@ -15,6 +15,7 @@ export default defineConfig({
       "sidePanel",
       "offscreen",
       "alarms",
+      "notifications",
       "unlimitedStorage",
       "declarativeNetRequest",
     ],
@@ -26,8 +27,7 @@ export default defineConfig({
     ],
     optional_host_permissions: ["http://*/*", "https://*/*"],
     content_security_policy: {
-      extension_pages:
-        "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';",
+      extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';",
     },
     action: { default_title: "打开 KeJi Note" },
     commands: { _execute_action: { suggested_key: "Alt+Shift+K" } },

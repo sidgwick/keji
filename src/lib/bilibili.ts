@@ -19,6 +19,21 @@ async function api<T>(url: string, label: string): Promise<T> {
   return result.data;
 }
 
+// 输入就地校验：返回中文问题文案，合法返回 ""；短链需联网解析，放行
+export function linkIssue(input: string): string {
+  const raw = input.trim();
+  if (!raw || /^BV[\w]+$/i.test(raw) || /b23\.tv/i.test(raw)) return "";
+  let url: URL;
+  try {
+    url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+  } catch {
+    return "请输入有效的 Bilibili 视频链接或 BV 号。";
+  }
+  if (!/(^|\.)bilibili\.com$/.test(url.hostname))
+    return "只支持 bilibili.com 链接、b23.tv 短链或 BV 号。";
+  return bvidOf(url) ? "" : "链接里没有视频号，请粘贴视频播放页链接。";
+}
+
 async function resolveVideoUrl(input: string): Promise<URL> {
   const raw = input.trim();
   if (/^BV[\w]+$/i.test(raw)) return new URL(`https://www.bilibili.com/video/${raw}`);
@@ -40,14 +55,16 @@ async function resolveVideoUrl(input: string): Promise<URL> {
   return url;
 }
 
+function bvidOf(url: URL): string | undefined {
+  if (/^\/list\//.test(url.pathname))
+    return url.searchParams.get("bvid")?.match(/^(BV[\w]+)$/i)?.[1];
+  return url.pathname.match(/\/video\/(BV[\w]+)/i)?.[1];
+}
+
 function bvidFromUrl(url: URL): string {
   if (!/(^|\.)bilibili\.com$/.test(url.hostname))
     throw new Error("请输入 Bilibili 视频链接或 BV 号。");
-  const bvid =
-    url.pathname.match(/\/video\/(BV[\w]+)/i)?.[1] ||
-    (/^\/list\//.test(url.pathname)
-      ? url.searchParams.get("bvid")?.match(/^(BV[\w]+)$/i)?.[1]
-      : undefined);
+  const bvid = bvidOf(url);
   if (!bvid) throw new Error("链接中没有 BVID。");
   return bvid;
 }

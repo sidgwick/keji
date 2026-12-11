@@ -1,4 +1,4 @@
-import { parseAnnotations } from "./model";
+import { parseAnnotations } from "./markdown";
 import type { Note, NoteAnnotation } from "./types";
 
 type TextSlice = { node: Text; start: number; end: number };

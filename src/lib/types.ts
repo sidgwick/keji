@@ -2,6 +2,9 @@ export type Mode = "text" | "image" | "video" | "omni";
 export type NoteKind = "detailed" | "summary" | "steps" | "timeline" | "custom";
 export type JobState =
   "queued" | "running" | "partial" | "done" | "failed" | "interrupted" | "cancelled";
+export const isBusy = (state?: string) => state === "queued" || state === "running";
+export const isFailed = (state?: string) =>
+  state === "failed" || state === "partial" || state === "interrupted";
 export type Segment = { start?: number; end?: number; text: string; review?: string };
 export type Episode = {
   id: string;
@@ -79,8 +82,11 @@ export type Job = {
   updatedAt: number;
   error?: string;
 };
+export type ChatProviderId = "openai" | "ollama";
+export type AsrProviderId = "whisper" | "openai" | "ollama";
 export type ModelConfig = {
   url: string;
+  provider: ChatProviderId;
   model: string;
   key: string;
   mode: Mode;
@@ -89,19 +95,33 @@ export type ModelConfig = {
   contextTokens: number;
   prompt?: string;
 };
-export type AsrConfig = { url: string; model: string; key: string; glossary: string };
+export type AsrConfig = {
+  url: string;
+  provider: AsrProviderId;
+  model: string;
+  key: string;
+  glossary: string;
+};
 export type WebdavConfig = { url: string; username: string; password: string; auto: boolean };
 export type StudySettings = {
   retention: number;
   dailyLimit: number;
   newLimit: number;
   activeRecall: boolean;
+  dailyNotify: boolean;
 };
 export type Settings = {
   model: ModelConfig;
   asr: AsrConfig;
   webdav: WebdavConfig;
   study: StudySettings;
+};
+export type MediaStats = {
+  total: number;
+  audio: number;
+  video: number;
+  clip: number;
+  combined: number;
 };
 export type Question = {
   id: string;

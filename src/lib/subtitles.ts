@@ -79,6 +79,8 @@ export const clock = (value: number) =>
     ? [Math.floor(value / 3600), Math.floor(value / 60) % 60, value % 60].map(pad).join(":")
     : `${Math.floor(value / 60)}:${pad(value % 60)}`;
 export const inlineStamp = (value: number) => `[${pad(value / 60)}:${pad(value % 60)}]`;
+export const stamped = (start: number | undefined, text: string) =>
+  `${start === undefined ? "" : `${inlineStamp(start)} `}${text}`;
 export function parseClock(raw: string): number | undefined {
   const t = raw.trim().replace(/^\[|\]$/g, "");
   const p = t ? t.split(":").map(Number) : [];
@@ -97,9 +99,7 @@ const LANGS: Record<string, string> = {
 export const langName = (raw: string) => LANGS[raw.trim().toLowerCase()] || raw;
 
 export function formatInlineTranscript(segments: Segment[]): string {
-  return segments
-    .map(({ start, text }) => `${start === undefined ? "" : `${inlineStamp(start)} `}${text}`)
-    .join("\n");
+  return segments.map(({ start, text }) => stamped(start, text)).join("\n");
 }
 
 export function parseInlineTranscript(input: string, previous: Segment[]): Segment[] {

@@ -3,16 +3,15 @@
   import { browser } from "wxt/browser";
   import { icon } from "./icons";
   import { createJob, db } from "../lib/db";
+  // prettier-ignore
   import {
-    cardsTsv,
-    previewIntervals,
-    recallFeedback,
-    reviewCard,
-    submitQuizAnswers,
+    cardsTsv, createCard, noteContext, resetCard,
+    previewIntervals, recallFeedback, reviewCard, submitQuizAnswers,
   } from "../lib/learn";
   import { getSettings } from "../lib/settings";
   import { clock, parseClock } from "../lib/subtitles";
-  import type { Episode, Job, Quiz, StudyCard, StudySettings } from "../lib/types";
+  import { isFailed } from "../lib/types";
+  import type { Episode, Job, Note, Quiz, StudyCard, StudySettings } from "../lib/types";
 
   export let episodeId: string;
   export let kind: "quiz" | "cards";
@@ -21,6 +20,7 @@
   export let cards: StudyCard[] = [];
   export let jobs: Job[] = [];
   export let episodes: Episode[] = [];
+  export let notes: Note[] = [];
   export let hasModel = false;
   export let hasTranscript = false;
   export let hasNote = false;
@@ -29,6 +29,7 @@
     dailyLimit: 50,
     newLimit: 20,
     activeRecall: false,
+    dailyNotify: false,
   };
   export let renderMarkdown: (text: string) => string;
   export let onTimeLink: (node: HTMLElement) => { destroy: () => void };
@@ -42,10 +43,11 @@
     okLabel?: string,
     danger?: boolean,
   ) => Promise<boolean>;
-  export let onAskAssistant: (prompt: string) => void;
+  export let onAskAssistant: (prompt: string, episodeId?: string) => void;
   export let onGoTranscript: (() => void) | undefined = undefined;
   export let onGoSettings: (() => void) | undefined = undefined;
   export let onGoCards: (() => void) | undefined = undefined;
+  export let onExit: (() => void) | undefined = undefined;
   export let onConfirmCardsMode: (() => Promise<"append" | "replace" | null>) | undefined =
     undefined;
   export let onDraftCard: (
@@ -104,6 +106,8 @@
   let doneCount = 0;
   let sessionTotal = 0;
   let ratedIds = new Set<string>();
+  // “重来”后等待到期回队的卡：本轮已计完成，但到期后允许再次入队
+  let relearnIds = new Set<string>();
   let undoStack: { card: StudyCard; wasRelearn: boolean; saved: boolean }[] = [];
   let recallDraft = "";
   let recallOverride: boolean | null = null;
@@ -162,20 +166,27 @@
     recallDraft = "";
     undoStack = [];
     ratedIds = new Set();
+    relearnIds = new Set();
     sessionIds = base.map((c) => c.id);
     sessionTotal = sessionIds.length;
   } else if (kind === "cards" && !practiceAhead) {
     const extra = dueOrdered
       .map((c) => c.id)
-      .filter((id) => !sessionIds.includes(id) && !ratedIds.has(id));
+      .filter((id) => !sessionIds.includes(id) && (!ratedIds.has(id) || relearnIds.has(id)));
     if (extra.length) {
       sessionIds = [...sessionIds, ...extra];
       sessionTotal += extra.length;
     }
   }
   $: card = activeIds.length ? cardMap.get(activeIds[0]!) : undefined;
-  $: if (card)
-    void previewIntervals(card, studySettings.retention).then((res) => (intervals = res));
+  $: if (card) {
+    const { id, dueAt } = card;
+    const retention = studySettings.retention;
+    void previewIntervals(card, retention).then((res) => {
+      if (card?.id === id && card.dueAt === dueAt && studySettings.retention === retention)
+        intervals = res;
+    });
+  }
   $: nextDueAt = scopedCards.length ? Math.min(...scopedCards.map((c) => c.dueAt)) : 0;
   $: job = jobs.findLast((item) => item.kind === kind && item.episodeId === episodeId);
   $: answeredCount = quiz ? Object.keys(quiz.answers).length : 0;
@@ -198,6 +209,7 @@
     .toSorted((a, b) => (a.suspended ? 1 : 0) - (b.suspended ? 1 : 0) || a.dueAt - b.dueAt);
   $: recallDiff =
     card && flipped && recallDraft.trim() ? recallFeedback(recallDraft, card.back) : null;
+  $: sourceCtx = card && flipped ? noteContext(notes, card.episodeId, card.start) : undefined;
 
   onMount(() => {
     const t = setInterval(() => (nowTs = Date.now()), 30_000);
@@ -285,6 +297,7 @@
     const saveSchedule = !practiceAhead || syncSchedule;
     try {
       let shortLearn = value === 1;
+      let leech = false;
       if (saveSchedule) {
         const updated = await reviewCard(card.id, value, studySettings.retention);
         const meta = cardMeta(updated);
@@ -293,19 +306,34 @@
           (value < 4 &&
             (meta.status === "learning" || meta.status === "relearning") &&
             updated.dueAt - Date.now() <= 20 * 60_000);
+        // 遗忘 ≥4 次的困难卡自动暂停，避免无效重复挤占每日额度
+        if (value === 1 && meta.lapses >= 4 && !updated.suspended) {
+          leech = true;
+          await db.cards.update(updated.id, { suspended: true });
+        }
         onBadge?.();
       }
-      const requeue = value === 1 || (shortLearn && activeIds.length > 1);
+      const requeue = !leech && (value === 1 || (shortLearn && activeIds.length > 1));
       const rest = activeIds.slice(1);
       undoStack = [...undoStack, { card: prevCard, wasRelearn: requeue, saved: saveSchedule }];
-      if (requeue) {
+      // “重来”按 FSRS 到期时间回队（约 1 分钟后），不立即重刷造成流畅错觉
+      if (requeue && saveSchedule && value === 1) {
+        ratedIds.add(card.id);
+        relearnIds.add(card.id);
+        sessionIds = rest;
+        doneCount += 1;
+        onNotify("已安排稍后重练，到期后自动回到队列。");
+      } else if (requeue) {
         const pos = value === 1 ? Math.min(2, rest.length) : rest.length;
         sessionIds = [...rest.slice(0, pos), card.id, ...rest.slice(pos)];
         if (value === 1 && !rest.length) onNotify("已加入本轮重练，请再次巩固。");
       } else {
         ratedIds.add(card.id);
+        relearnIds.delete(card.id);
         sessionIds = rest;
         doneCount += 1;
+        // prettier-ignore
+        if (leech) onNotify("此卡已遗忘 4 次，自动暂停。建议到「管理」拆成更小的卡或改写问法后恢复。");
       }
       flipped = false;
       inlineEdit = false;
@@ -330,11 +358,11 @@
         onBadge?.();
       }
       undoStack = undoStack.slice(0, -1);
+      // 撤销后必须能立即重评：从已评集合移除，卡片回到队首
+      ratedIds.delete(last.card.id);
+      relearnIds.delete(last.card.id);
       sessionIds = [last.card.id, ...sessionIds.filter((id) => id !== last.card.id)];
-      if (!last.wasRelearn) {
-        ratedIds.delete(last.card.id);
-        doneCount = Math.max(0, doneCount - 1);
-      }
+      if (!last.wasRelearn || last.saved) doneCount = Math.max(0, doneCount - 1);
       flipped = false;
       inlineEdit = false;
     } finally {
@@ -390,9 +418,21 @@
     onNotify("闪卡已更新。");
   }
 
+  async function resetCardProgress(item: StudyCard) {
+    // prettier-ignore
+    const ok = await onConfirmAction("重置记忆进度", `将清空「${item.front}」的复习历史与排期，按新卡从今天重新学习。卡片内容不变。`, "重置进度", true);
+    if (!ok) return;
+    await resetCard(item.id, studySettings.retention);
+    ratedIds.delete(item.id);
+    relearnIds.delete(item.id);
+    onBadge?.();
+    onNotify("已重置为新卡，今天到期。");
+  }
+
   async function toggleSuspend(item: StudyCard) {
     const next = !item.suspended;
-    if (next) ratedIds.add(item.id);
+    // prettier-ignore
+    if (next) { ratedIds.add(item.id); relearnIds.delete(item.id); }
     else ratedIds.delete(item.id);
     await db.cards.update(item.id, { suspended: next });
     if (next && !manageMode) {
@@ -411,15 +451,21 @@
     onNotify("闪卡已删除。");
   }
 
+  // 转闪卡背面只放正确结论，一卡一点；解析走「问助教」，不塞进记忆卡
+  // prettier-ignore
+  const quizFront = (q: Quiz["questions"][number]) =>
+    q.prompt.replace(/^(?:根据(?:课程)?素材[，,]?|视频中|素材中|下列关于|以下哪项(?:关于)?)/g, "").trim() || q.prompt;
   const draftQuizCard = (q: Quiz["questions"][number]) =>
-    onDraftCard(
-      q.prompt
-        .replace(/^(?:根据(?:课程)?素材[，,]?|视频中|素材中|下列关于|以下哪项(?:关于)?)/g, "")
-        .trim() || q.prompt,
-      `${q.options[q.answer]}。${q.explanation}`,
-      q.start,
-      q.id,
-    );
+    onDraftCard(quizFront(q), q.options[q.answer] ?? "", q.start, q.id);
+
+  // 错题一键入复习：明天到期，避免当场重做的流畅错觉
+  async function wrongToCard(q: Quiz["questions"][number]) {
+    // prettier-ignore
+    const card = await createCard(episodeId, quizFront(q), q.options[q.answer] ?? "", q.start, studySettings.retention, q.id);
+    await db.cards.update(card.id, { dueAt: Date.now() + 86_400_000 });
+    onBadge?.();
+    onNotify("错题已加入复习，明天到期。");
+  }
 
   async function copyStudy() {
     const text =
@@ -449,11 +495,35 @@
 
 <svelte:window onkeydown={onKey} />
 
-{#snippet cardBody(text: string)}
+{#snippet genBtn(cls: string, label: string)}
+  <button
+    class={cls}
+    disabled={busy || !canGenerate || job?.state === "running" || job?.state === "queued"}
+    onclick={generate}
+  >
+    {label}
+  </button>
+{/snippet}
+
+<!-- 空态出路：可生成则生成，缺模型去配置，缺素材去准备文字稿 -->
+{#snippet genOrGo(label: string)}
+  {#if canGenerate}
+    {@render genBtn("primary", label)}
+  {:else if !hasModel && onGoSettings}
+    <button class="primary" onclick={onGoSettings}>去配置模型</button>
+  {:else if onGoTranscript}
+    <span class="hint">出题与出卡需要文字稿或已完成的笔记作为依据。</span>
+    <button class="primary" onclick={onGoTranscript}>去准备文字稿</button>
+  {/if}
+{/snippet}
+
+{#snippet cardBody(text: string, epId = episodeId)}
   {#if isPlainShort(text)}
     <h2>{text}</h2>
   {:else}
-    <div class="preview card-rich" use:onTimeLink>{@html renderMarkdown(text)}</div>
+    <!-- 全库复习时卡片可能属于其他讲，时间链接必须落到卡片自己的讲 -->
+    <!-- prettier-ignore -->
+    <div class="preview card-rich" data-episode={epId} use:onTimeLink>{@html renderMarkdown(text)}</div>
   {/if}
 {/snippet}
 
@@ -481,6 +551,8 @@
         style="width:130px"
       />
       <div class="actions">
+        <!-- prettier-ignore -->
+        <button class="ghost btn-sm muted" onclick={() => resetCardProgress(item)} title="清空这张卡的记忆排期，按新卡重新学习">重置进度</button>
         <button class="secondary btn-sm" onclick={onCancel}>取消</button>
         <button class="primary btn-sm" onclick={() => saveCardEdit(item)}>保存</button>
       </div>
@@ -493,7 +565,7 @@
     <div class="job" role="status">
       <span>{job.stage}</span>
       {#if job.error}<span class="error">{job.error.replace(/^Error:\s*/i, "")}</span>{/if}
-      {#if ["failed", "partial", "interrupted"].includes(job.state)}
+      {#if isFailed(job.state)}
         <div class="actions">
           <button class="ghost btn-sm" onclick={() => onRetry(job!)}>重试</button>
         </div>
@@ -563,13 +635,7 @@
             </button>
           {/if}
           {#if episodeId && quiz}
-            <button
-              class="secondary btn-sm"
-              disabled={busy || !canGenerate || job?.state === "running" || job?.state === "queued"}
-              onclick={generate}
-            >
-              重新生成
-            </button>
+            {@render genBtn("secondary btn-sm", "重新生成")}
           {/if}
         </div>
       {/if}
@@ -644,8 +710,14 @@
               </div>
               <div class="toolbar" style="margin-top:8px">
                 {#if question.start !== undefined && !hasInlineStamp}
-                  <button class="ghost btn-sm" onclick={() => onJump(question.start!)}>
+                  <button class="ghost btn-sm" onclick={() => onJump(question.start!, episodeId)}>
                     回看 {clock(question.start)}
+                  </button>
+                {/if}
+                {#if chosen !== question.answer}
+                  <!-- prettier-ignore -->
+                  <button class="primary btn-sm" disabled={cardExists} onclick={() => wrongToCard(question)}>
+                    {cardExists ? "已加入复习 ✓" : "错题加入复习"}
                   </button>
                 {/if}
                 <button
@@ -656,7 +728,7 @@
                   {cardExists
                     ? "已转闪卡 ✓"
                     : chosen === question.answer
-                      ? "不太稳 · 转闪卡"
+                      ? "巩固此题 · 转闪卡"
                       : "转为闪卡"}
                 </button>
                 <button
@@ -687,13 +759,7 @@
         <strong>还没有随堂自测题</strong>
         <span class="hint">根据本节内容生成 5–8 道覆盖概念辨析与场景应用的单选题。</span>
         {#if episodeId}
-          <button
-            class="primary"
-            disabled={busy || !canGenerate || job?.state === "running" || job?.state === "queued"}
-            onclick={generate}
-          >
-            生成 5–8 道题
-          </button>
+          {@render genOrGo("生成 5–8 道题")}
         {/if}
       </div>
     {/if}
@@ -754,13 +820,7 @@
           </details>
         {/if}
         {#if episodeId && (currentCards.length || manageMode)}
-          <button
-            class="secondary btn-sm"
-            disabled={busy || !canGenerate || job?.state === "running" || job?.state === "queued"}
-            onclick={generate}
-          >
-            生成 6–12 张卡
-          </button>
+          {@render genBtn("secondary btn-sm", "生成 6–12 张卡")}
         {/if}
       </div>
     </div>
@@ -874,8 +934,8 @@
             · 剩余 {activeIds.length} 张
           </span>
           <div class="toolbar">
-            {#if undoStack.length}
-              <button class="ghost btn-sm muted" onclick={undoRate}>撤销 (Ctrl+Z)</button>
+            {#if onExit}
+              <button class="ghost btn-sm muted" onclick={onExit}>← 返回课程</button>
             {/if}
             {#if !flipped && !inlineEdit}
               <label class="check hint" for="recall-toggle" style="font-size:12px">
@@ -894,7 +954,7 @@
         {#if inlineEdit}
           {@render cardEditor(card, () => (inlineEdit = false))}
         {:else if !flipped}
-          {@render cardBody(card.front)}
+          {@render cardBody(card.front, card.episodeId)}
           {#if showRecall}
             <textarea
               id="recall-draft"
@@ -912,9 +972,19 @@
               style="max-width:520px"></textarea>
           {/if}
           <button class="primary" onclick={() => (flipped = true)}>显示答案（Space）</button>
+          {#if !showRecall}
+            <p class="hint" style="margin:0">先在心里想一想答案，再翻面核对，记忆更牢。</p>
+          {/if}
         {:else}
           <p class="hint" style="margin:0;max-width:640px">{card.front}</p>
-          {@render cardBody(card.back)}
+          {@render cardBody(card.back, card.episodeId)}
+          {#if sourceCtx}
+            <!-- prettier-ignore -->
+            <details data-episode={card.episodeId} style="max-width:640px;width:100%;text-align:left">
+              <summary class="hint" style="cursor:pointer">来自笔记：{sourceCtx.heading}</summary>
+              <div class="preview" use:onTimeLink>{@html renderMarkdown(sourceCtx.body)}</div>
+            </details>
+          {/if}
           {#if recallDiff}
             <div class="recall-box">
               <div class="hint">你的回忆（关键词命中 {recallDiff.score}%）：{recallDraft}</div>
@@ -961,6 +1031,7 @@
               onclick={() =>
                 onAskAssistant(
                   `我对这张闪卡有疑问：\n问题：${card!.front}\n答案：${card!.back}\n请帮我结合课程原理解释清楚。`,
+                  card!.episodeId,
                 )}
             >
               问助教
@@ -985,6 +1056,12 @@
           </span>
         {/if}
         <div class="toolbar">
+          {#if undoStack.length}
+            <button class="secondary btn-sm" onclick={undoRate}>撤销上一步 (Ctrl+Z)</button>
+          {/if}
+          {#if onExit}
+            <button class="secondary btn-sm" onclick={onExit}>← 返回课程</button>
+          {/if}
           {#if scopedCards.length}
             <button
               class="secondary btn-sm"
@@ -997,13 +1074,9 @@
               提前练习全部（{scopedCards.length} 张）
             </button>
           {:else if episodeId && !allDue}
-            <button
-              class="primary"
-              disabled={busy || !canGenerate || job?.state === "running" || job?.state === "queued"}
-              onclick={generate}
-            >
-              生成 6–12 张卡
-            </button>
+            {@render genOrGo("生成 6–12 张卡")}
+          {:else if !episodeId && onExit}
+            <button class="primary" onclick={onExit}>去课程生成闪卡</button>
           {/if}
         </div>
       </div>

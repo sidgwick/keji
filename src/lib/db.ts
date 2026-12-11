@@ -43,7 +43,7 @@ const STORES = {
   quizzes: "id,episodeId",
   cards: "id,episodeId,dueAt,deleted",
   reviews: "id,cardId,at",
-  assets: "id,digest",
+  assets: "id,digest,episodeId",
   jobs: "id,kind,state,episodeId",
   sync: "id",
 };
@@ -65,6 +65,7 @@ export const db = new Dexie("keji-note") as Dexie & {
 
 db.version(1).stores(STORES);
 db.version(2).stores({ ...STORES, chats: "id,episodeId,updatedAt" });
+db.version(3).stores({ assets: "id,digest,episodeId" });
 
 db.on(
   "ready",
@@ -113,6 +114,38 @@ export async function saveNote(
     const updated = { ...note, revision: expectedRevision + 1, updatedAt: Date.now() };
     await db.notes.put(updated);
     return updated;
+  });
+}
+
+export async function clearAllLocalDb(): Promise<void> {
+  await db.transaction("rw", db.tables, async () => {
+    const sync = await db.sync.get("webdav");
+    for (const table of db.tables) await table.clear();
+    // 保留 WebDAV 同步基线：清空后本地行相对基线即为“已删除”，
+    // 下次同步会把删除推送到远端，而不是把远端数据重新拉回本机。
+    if (sync) await db.sync.put(sync);
+  });
+}
+
+export async function deleteEpisodeData(epIds: string[]): Promise<void> {
+  if (!epIds.length) return;
+  await db.transaction("rw", db.tables, async () => {
+    const noteIds = await db.notes.where("episodeId").anyOf(epIds).primaryKeys();
+    const cardIds = await db.cards.where("episodeId").anyOf(epIds).primaryKeys();
+    await db.revisions.where("noteId").anyOf(noteIds).delete();
+    await db.reviews.where("cardId").anyOf(cardIds).delete();
+    const byEpisode = [
+      db.assets,
+      db.workspaces,
+      db.transcripts,
+      db.notes,
+      db.quizzes,
+      db.cards,
+      db.jobs,
+      db.chats,
+    ];
+    for (const table of byEpisode) await table.where("episodeId").anyOf(epIds).delete();
+    await db.episodes.bulkDelete(epIds);
   });
 }
 

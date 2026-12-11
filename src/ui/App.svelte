@@ -11,9 +11,9 @@
   import type { StreamTargetChunk } from "mediabunny";
   import { episodeOfPage, missingEpisodes } from "../lib/batch";
   import "katex/dist/katex.min.css";
-  import { chat, parseAnnotations, preprocessMarkdown } from "../lib/model";
+  import { parseAnnotations, preprocessMarkdown } from "../lib/markdown";
+  import { probeMedia, transcribe } from "../lib/llm";
   import { applyHighlights, captureAnchor, readNoteAnnos } from "../lib/annotations";
-  import { transcribe } from "../lib/asr";
   import { capture, importSnapshot, validateSnapshot } from "../lib/backup";
   import { authorization, syncWebdav } from "../lib/sync";
   import MarkdownEditor from "./MarkdownEditor.svelte";
@@ -24,15 +24,30 @@
   import Study from "./Study.svelte";
   import Assistant from "./Assistant.svelte";
   import Library from "./Library.svelte";
-  import { createJob, db, pruneWorkspaces, saveNote, type Asset, type Revision } from "../lib/db";
+  import {
+    clearAllLocalDb,
+    createJob,
+    db,
+    deleteEpisodeData,
+    pruneWorkspaces,
+    saveNote,
+    type Asset,
+    type Revision,
+  } from "../lib/db";
   import {
     BILIBILI_MATCHES,
     cleanTabTitle,
     getEpisode,
     getPlatformTranscript,
     isBilibiliVideoUrl,
+    linkIssue,
   } from "../lib/bilibili";
-  import { defaultSettings, getSettings, saveSettings } from "../lib/settings";
+  import {
+    defaultSettings,
+    getSettings,
+    mergeImportedSettings,
+    saveSettings,
+  } from "../lib/settings";
   import {
     clock,
     exportSubtitle,
@@ -43,24 +58,28 @@
     parseInlineTranscript,
     validateCues,
   } from "../lib/subtitles";
-  import type {
-    Episode,
-    Job,
-    Note,
-    NoteAnnotation,
-    NoteKind,
-    Quiz,
-    Review,
-    Segment,
-    Settings,
-    StudyCard,
-    Transcript,
-    Workspace,
+  import {
+    type Episode,
+    type Job,
+    type Note,
+    type NoteAnnotation,
+    type NoteKind,
+    type Quiz,
+    type Review,
+    type Segment,
+    type Settings,
+    type StudyCard,
+    type Transcript,
+    type Workspace,
+    isBusy,
+    isFailed,
   } from "../lib/types";
 
   type View = "episode" | "library" | "settings" | "due-cards";
   type EpisodeTab = "notes" | "transcript" | "assistant" | "quiz" | "cards";
   type Theme = "auto" | "light" | "dark";
+  // prettier-ignore
+  type ModalAction = { value: string; label: string; kind?: "primary" | "secondary" | "danger-btn" };
   type ModalSpec = {
     title: string;
     body?: string;
@@ -70,9 +89,14 @@
     inputValue2?: string;
     inputLabel3?: string;
     inputValue3?: string;
-    actions: { value: string; label: string; kind?: "primary" | "secondary" | "danger-btn" }[];
+    confirmText?: string;
+    actions: ModalAction[];
   };
 
+  // prettier-ignore
+  const jobKinds: Record<string, string> = { note: "笔记", asr: "转写", quiz: "自测", cards: "闪卡", sync: "同步" };
+  // prettier-ignore
+  function goStep(tab: EpisodeTab) { episodeTab = tab; void navigate("episode"); }
   const labels: Record<NoteKind, string> = {
     detailed: "详细笔记",
     summary: "精简总结",
@@ -140,6 +164,7 @@
   let assetUrls: Record<string, string> = {};
   let syncConflicts: { id: string; baseline?: string; updatedAt: number }[] = [];
   let recoveryPoints: typeof syncConflicts = [];
+  let lastSyncAt = 0;
   let selectedKind: NoteKind = (
     query.get("kind") && query.get("kind")! in labels ? query.get("kind") : "detailed"
   ) as NoteKind;
@@ -215,11 +240,13 @@
   let modalResolve: ((val: string | null) => void) | undefined;
   let wsSubscription: { unsubscribe(): void } | undefined;
 
-  const isBusy = (s?: string) => s === "queued" || s === "running";
   const isErrorText = (v: string) =>
     /失败|错误|无效|没有|未|超|不能|冲突|中断|中止|请先|找不到|无法|请到/.test(v);
+  // prettier-ignore
   const noteStatusText = (n: Note) =>
-    isNoteComplete(n) ? "已完成" : isBusy(n.state) ? "进行中" : "未完成";
+    isNoteComplete(n) ? "已整理" : isBusy(n.state) ? "生成中" : isFailed(n.state) ? "生成失败" : "未整理";
+  // BV 输入就地校验；短链需联网解析，放行
+  $: linkProblem = linkIssue(link);
   const headerTitleMap = (v: View, ep?: Episode) =>
     ({
       settings: "设置",
@@ -345,10 +372,12 @@
     )
     .at(-1);
   $: activeJobs = jobs.filter((j) => isBusy(j.state));
+  // 失败且无断点进度：主按钮直接“重试生成”而不是重新排队
+  $: retryNote = noteJob && !noteJob.completed && ["failed", "interrupted"].includes(noteJob.state);
   $: failedJobs = [
     ...new Map(jobs.map((j) => [`${j.kind}:${j.episodeId}:${j.noteId || ""}`, j])).values(),
   ]
-    .filter((j) => ["failed", "partial", "interrupted"].includes(j.state))
+    .filter((j) => isFailed(j.state))
     .slice(-5)
     .reverse();
   $: hasModel = !!(settings.model.url && settings.model.model);
@@ -357,6 +386,20 @@
     (!!transcript || settings.model.mode === "omni") &&
     (selectedKind !== "custom" || !!customPrompt.trim());
   $: sourceText = draftSegments.map((s) => s.text).join("\n");
+  // prettier-ignore
+  $: exitDueCards = view === "due-cards" ? () => void navigate(episode ? "episode" : "library") : undefined;
+  // prettier-ignore
+  $: modalOkDisabled = (act: ModalAction) =>
+    !!modalSpec?.confirmText && act.kind === "danger-btn" && modalInput.trim() !== modalSpec.confirmText;
+  // prettier-ignore
+  const hhmm = (t: number) => new Date(t).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  $: jobMeta = (j: Job) => `${jobKinds[j.kind]} · ${hhmm(j.updatedAt)} · ${j.stage}`;
+  // prettier-ignore
+  $: noteSteps = [["02", settings.model.mode === "omni" ? "准备素材" : "准备文字稿", "transcript"], ["03", "生成笔记", "notes"]] as [string, string, EpisodeTab][];
+  // prettier-ignore
+  $: noteFailText = noteJob ? `上次生成${noteJob.state === "partial" ? "部分完成" : "失败"}：${noteJob.error || noteJob.stage}` : "";
+  // prettier-ignore
+  $: retryKeepText = noteJob ? `从断点继续重试（已保留 ${noteJob.completed}/${noteJob.total || noteJob.completed}）` : "";
   $: bulkEstimated =
     !!transcript?.estimated ||
     (draftSegments.length > 0 &&
@@ -412,6 +455,12 @@
     { total: 0, audio: 0, video: 0, clip: 0, combined: 0 },
   );
   $: mediaEpisodeCount = new Set(mediaAssets.map((item) => item.episodeId).filter(Boolean)).size;
+  $: localCounts = {
+    courses: new Set(allEpisodes.map((ep) => ep.bvid || ep.id)).size,
+    notes: allNotes.length,
+    cards: activeCards.length,
+    transcripts: transcriptEpIds.size,
+  };
   $: settingsDirty = JSON.stringify(settings) !== JSON.stringify(savedSettings);
   $: showStudy =
     view === "due-cards" ||
@@ -431,6 +480,8 @@
   $: showRail = !sidePanelMode && railOpen && railHasTab[effectiveRailTab];
   $: isFeishuRail = showRail && effectiveRailTab === "notes" && showPreview;
 
+  const revealAnnoPanel = () =>
+    sidePanelMode ? (noteEditorOpen = true) : ((railOpen = true), (railTab = "notes"));
   const refreshOrigins = () =>
     void browser.permissions.getAll().then(({ origins }) => (authorizedOrigins = origins || []));
   const refreshOpenTabs = () =>
@@ -544,6 +595,7 @@
           v.filter((i) => i.id.startsWith(p)).sort((a, b) => b.updatedAt - a.updatedAt);
         syncConflicts = sort("conflict:");
         recoveryPoints = sort("restore:");
+        lastSyncAt = v.find((i) => i.id === "webdav")?.updatedAt ?? 0;
       }),
     ];
     void getSettings().then((v) => {
@@ -612,17 +664,18 @@
     modalResolve = undefined;
     modalSpec = null;
   }
-  async function confirmAction(title: string, body: string, okLabel = "确定", danger = false) {
-    return (
-      (await openModal({
-        title,
-        body,
-        actions: [
-          { value: "cancel", label: "取消", kind: "secondary" },
-          { value: "ok", label: okLabel, kind: danger ? "danger-btn" : "primary" },
-        ],
-      })) === "ok"
-    );
+  // backup=true 时三选一：取消 / 先导出仅数据备份再删 / 直接删
+  // prettier-ignore
+  async function confirmAction(title: string, body: string, okLabel = "确定", danger = false, backup = false) {
+    // prettier-ignore
+    const ok: ModalAction = { value: "ok", label: okLabel, kind: danger ? "danger-btn" : "primary" };
+    const actions: ModalAction[] = [{ value: "cancel", label: "取消", kind: "secondary" }];
+    if (backup) actions.push({ value: "backup", label: "导出备份后删除", kind: "secondary" });
+    const ans = await openModal({ title, body, actions: [...actions, ok] });
+    // prettier-ignore
+    if (ans === "backup")
+      download(`KeJi-Note-删除前备份-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(await capture()), "application/json;charset=utf-8");
+    return ans === "ok" || ans === "backup";
   }
 
   function clampMenu(node: HTMLDetailsElement) {
@@ -694,11 +747,7 @@
       if (mark?.dataset.annoId) {
         const id = mark.dataset.annoId;
         activeAnnoId = id;
-        if (sidePanelMode) noteEditorOpen = true;
-        else {
-          railOpen = true;
-          railTab = "notes";
-        }
+        revealAnnoPanel();
         void tick().then(() =>
           document
             .querySelector(`[data-anno-card="${id}"]`)
@@ -709,7 +758,8 @@
       const a = (e.target as HTMLElement).closest('a[href^="#time="]') as HTMLAnchorElement | null;
       if (a) {
         e.preventDefault();
-        void jumpAt(Number(a.hash.slice(6)));
+        // prettier-ignore
+        void jumpAt(Number(a.hash.slice(6)), a.closest<HTMLElement>("[data-episode]")?.dataset.episode);
       }
     };
     const onOver = (e: MouseEvent) => {
@@ -1113,7 +1163,7 @@
     if (!file || !file.type.startsWith("image/")) return;
     event.preventDefault();
     await run(async () => {
-      const mdImg = `\n![图片](asset:${await addImage(file)})\n`;
+      const mdImg = `\n![图片](asset:${await addImage(file, episode?.id)})\n`;
       if (!showPreview && mdEditor) mdEditor.insertText(mdImg);
       else markdown += mdImg;
       changed();
@@ -1245,7 +1295,7 @@
         ? await (await fetch(res.dataUrl)).blob()
         : await keyframeBlob(episode!, t);
       if (!blob) throw new Error("未能提取当前画面。");
-      markdown = `${markdown.trimEnd()}\n\n![画面 ${clock(t)}](asset:${await addImage(blob)})\n`;
+      markdown = `${markdown.trimEnd()}\n\n![画面 ${clock(t)}](asset:${await addImage(blob, episode!.id)})\n`;
       await writeCurrentNote("done");
       noteDirty = false;
       message = `已截取 ${clock(t)} 画面插入笔记。`;
@@ -1256,7 +1306,7 @@
     if (episode) void tabMsg(episode, { type: "pause" });
   };
 
-  async function jumpAt(seconds: number, episodeId = episode?.id) {
+  async function jumpAt(seconds: number, episodeId?: string) {
     const targetEp = episodeId ? await db.episodes.get(episodeId) : episode;
     if (!targetEp || !Number.isFinite(seconds) || seconds < 0 || seconds > targetEp.duration)
       return;
@@ -1365,7 +1415,7 @@
       if (
         !(await confirmAction(
           "批量转写无字幕小节",
-          `将为 ${targets.length} 个暂无文字稿的小节排队语音转写（请确保本机 ASR 服务可用）。`,
+          `将为 ${targets.length} 个暂无文字稿的小节排队语音转写（请确保本机 ASR 服务可用）。\n\n讲次：${targets.map((p) => `P${p.page}`).join("、")}\n每讲需完整处理音轨，按队列顺序执行，耗时取决于音轨长度与本机服务速度。`,
           `开始转写（${targets.length} 讲）`,
         ))
       )
@@ -1539,11 +1589,7 @@
     const time = await syncBilibiliTime();
     annoDraft = { ...(time !== undefined ? { time } : {}), anchorTop: 0 };
     activeAnnoId = "";
-    if (sidePanelMode) noteEditorOpen = true;
-    else {
-      railOpen = true;
-      railTab = "notes";
-    }
+    revealAnnoPanel();
   }
 
   async function queueNote(mediaOnly = false) {
@@ -1594,7 +1640,7 @@
       if (
         !(await confirmAction(
           `批量生成「${labels[selectedKind]}」`,
-          `将为 ${targets.length} 个尚未完成的小节排队生成「${labels[selectedKind]}」，可能产生模型调用费用。\n\n注意：无平台字幕且未预先转写的小节将自动跳过${settings.model.mode === "omni" ? "（全模态模式除外）" : ""}。`,
+          `将为 ${targets.length} 个尚未完成的小节排队生成「${labels[selectedKind]}」，可能产生模型调用费用。\n\n讲次：${targets.map((t) => `P${t.page}`).join("、")}\n每讲约 1–3 分钟，按队列顺序执行。\n\n注意：无平台字幕且未预先转写的小节将自动跳过${settings.model.mode === "omni" ? "（全模态模式除外）" : ""}。`,
           `开始排队（${targets.length} 讲）`,
         ))
       )
@@ -1758,8 +1804,7 @@
   const testModel = () =>
     run(async () => {
       await checkSettingsPermission(false, "model");
-      await chat(settings.model, "只回答 OK。", "连接测试", AbortSignal.timeout(15000));
-      message = "文本模型连接成功。此测试未验证图片、视频或音频能力。";
+      message = await probeMedia(settings.model);
     });
   const testAsr = () =>
     run(async () => {
@@ -1832,20 +1877,66 @@
   }
 
   const exportBackup = () =>
-    run(async () =>
+    run(async () => {
+      const ans = await openModal({
+        title: "导出完整备份",
+        body: "可选择是否同时导出本机配置（模型接口、ASR、WebDAV、学习参数与界面主题）。\n包含密钥的备份含有明文 API Key 与密码，请妥善保管，勿公开分享。",
+        actions: [
+          { value: "cancel", label: "取消", kind: "secondary" },
+          { value: "data", label: "仅导出学习数据", kind: "secondary" },
+          { value: "safe", label: "含配置（不含密钥）", kind: "secondary" },
+          { value: "full", label: "含完整配置（含密钥）", kind: "primary" },
+        ],
+      });
+      if (ans === "cancel" || !ans) return;
+      const snapshot = await capture(
+        ans === "data" ? undefined : { settings, includeSecrets: ans === "full", theme },
+      );
       download(
-        `KeJi-Note-备份-${new Date().toISOString().slice(0, 10)}.json`,
-        JSON.stringify(await capture()),
+        `KeJi-Note-备份-${new Date().toISOString().slice(0, 10)}${ans === "data" ? "" : "-含配置"}.json`,
+        JSON.stringify(snapshot),
         "application/json;charset=utf-8",
-      ),
-    );
+      );
+    });
   async function importBackup(file: File | undefined) {
     if (!file) return;
     await run(async () => {
       if (file.size > 200_000_000) throw new Error("备份超过 200 MB，无法导入。");
-      await importSnapshot(validateSnapshot(JSON.parse(await file.text())));
+      const snap = validateSnapshot(JSON.parse(await file.text()));
+      let importSettings = false;
+      if (snap.settings) {
+        const ans = await openModal({
+          title: "备份包含本机配置",
+          body: `检测到该备份包含本机配置（模型、ASR、WebDAV、学习参数${snap.theme ? "与界面主题" : ""}）。是否一并导入配置？\n未包含密钥的备份会自动保留相同地址的本机密钥。`,
+          actions: [
+            { value: "cancel", label: "取消", kind: "secondary" },
+            { value: "data", label: "仅导入学习数据", kind: "secondary" },
+            { value: "all", label: "导入数据与配置", kind: "primary" },
+          ],
+        });
+        if (ans === "cancel" || !ans) return;
+        importSettings = ans === "all";
+      }
+      await importSnapshot(snap);
+      if (!importSettings || !snap.settings) {
+        message = "备份已按更新时间合并导入；导入前状态已保存为恢复点。";
+        notifyBadge();
+        return;
+      }
+      const merged = mergeImportedSettings(settings, snap.settings);
+      let permPending = false;
+      settings = merged;
+      try {
+        await checkSettingsPermission(true);
+      } catch {
+        // 未授权或地址不合法都会落到这里：先落盘，再提示用户到设置页手动授予权限。
+        await browser.storage.local.set({ settings: merged });
+        savedSettings = structuredClone(merged);
+        permPending = true;
+      }
+      if (snap.theme) applyTheme(snap.theme);
+      message = `已合并导入备份与配置；导入前数据已保存为恢复点。${permPending ? "请在设置页点击“保存全部设置”授予新服务域名权限。" : ""}`;
       notifyBadge();
-      message = "备份已按更新时间合并导入；导入前状态已保存为恢复点。";
     });
   }
   const syncNow = (dir: "both" | "pull" | "upload") =>
@@ -1925,18 +2016,68 @@
     });
   }
 
-  async function deleteEpisodeNotes(ep: Episode, epNotes: Note[]) {
-    const promptBody =
-      epNotes.length > 1
-        ? `将删除 P${ep.page} · ${ep.title} 的 ${epNotes.length} 篇笔记；删除后可通过备份恢复。`
-        : `确定删除“${epNotes[0]?.title || ep.title}”？删除后可通过备份恢复。`;
-    if (!(await confirmAction("删除本讲笔记", promptBody, "删除", true))) return;
+  async function deleteEpisodesData(epIds: string[], done: string) {
+    for (const j of activeJobs.filter((j) => epIds.includes(j.episodeId || "")))
+      await browser.runtime.sendMessage({ type: "cancel", id: j.id }).catch(() => {});
+    const current = !!episode && epIds.includes(episode.id);
+    if (current) {
+      clearTimeout(saveTimer);
+      clearTimeout(transcriptSaveTimer);
+    }
+    await deleteEpisodeData(epIds);
+    notifyBadge();
+    message = done;
+    if (current) location.replace(`${location.pathname}?view=library`);
+  }
+
+  const deletedScope = "文字稿与转写、自测、闪卡与复习记录、AI 对话、图片、媒体缓存、任务记录。";
+
+  async function deleteEpisode(ep: Episode, noteCount: number) {
+    const body = `将永久删除 P${ep.page} · ${ep.title} 在本机的全部数据：${noteCount ? `${noteCount} 篇笔记与批注、` : ""}${deletedScope}\n此操作不可撤销，建议先导出完整备份。`;
+    if (await confirmAction("删除本讲数据", body, "删除本讲数据", true, true))
+      await run(() =>
+        deleteEpisodesData([ep.id], `已删除 P${ep.page} · ${ep.title} 的全部本机数据。`),
+      );
+  }
+
+  async function deleteCourseNotes(bvid: string, courseTitle: string) {
+    const epIds = allEpisodes.filter((e) => e.bvid === bvid).map((e) => e.id);
+    const noteCount = allNotes.filter((n) => epIds.includes(n.episodeId)).length;
+    // 只按本机实际存在的讲次记录计数，与单讲删除口径一致
+    const body = `将永久删除《${courseTitle}》在本机的全部数据：${epIds.length} 讲课程记录、${noteCount ? `${noteCount} 篇笔记与批注、` : ""}${deletedScope}\n此操作不可撤销，建议先导出完整备份。`;
+    if (await confirmAction("删除整门课程", body, "删除整门课程", true, true))
+      await run(() => deleteEpisodesData(epIds, `已删除《${courseTitle}》的全部本机数据。`));
+  }
+
+  async function clearLocalData() {
+    const ans = await openModal({
+      title: "一键清理本机内容",
+      body: `将永久清空本机全部课程、笔记、批注、文字稿、自测、闪卡、AI 对话、图片、媒体缓存、任务记录与恢复点。\n此操作不可撤销，建议先导出完整备份。${settings.webdav.url ? "\n\n⚠ 云端后果：已配置 WebDAV，下次同步会把这次清空推送到远程备份，远程内容一并删除。如需保留云端数据，请先在设置关闭自动同步并断开 WebDAV。" : ""}`,
+      inputLabel: "输入「清空」以确认",
+      confirmText: "清空",
+      actions: [
+        { value: "cancel", label: "取消", kind: "secondary" },
+        { value: "content", label: "清理学习内容（保留配置）", kind: "danger-btn" },
+        { value: "all", label: "全部清空（含配置）", kind: "danger-btn" },
+      ],
+    });
+    if (ans !== "content" && ans !== "all") return;
     await run(async () => {
-      await db.transaction("rw", db.notes, async () => {
-        for (const n of epNotes) await saveNote({ ...n, deleted: true }, n.revision);
-      });
-      if (episode?.id === ep.id) selectKind(selectedKind, editingNoteId);
-      message = "本讲笔记已删除。";
+      clearTimeout(saveTimer);
+      clearTimeout(transcriptSaveTimer);
+      for (const j of activeJobs)
+        await browser.runtime.sendMessage({ type: "cancel", id: j.id }).catch(() => {});
+      wsSubscription?.unsubscribe();
+      await clearAllLocalDb();
+      localStorage.removeItem("keji-note:asr-dismissed");
+      if (ans === "all") {
+        await browser.storage.local.remove("settings");
+        localStorage.removeItem("keji-note:theme");
+        localStorage.removeItem("bbbnote:theme");
+      }
+      notifyBadge();
+      // 数据已全部清空，重载页面以确保所有 liveQuery 与工作区状态一并复位。
+      location.replace(`${location.pathname}?view=library`);
     });
   }
 
@@ -2006,11 +2147,7 @@
       createdAt: Date.now(),
       comments: [{ id: crypto.randomUUID(), text: clean, createdAt: Date.now() }],
     };
-    if (sidePanelMode) noteEditorOpen = true;
-    else {
-      railOpen = true;
-      railTab = "notes";
-    }
+    revealAnnoPanel();
     await saveAnnotations([...noteAnnotations, item]);
     activeAnnoId = item.id;
     message = "已存入笔记批注。";
@@ -2027,11 +2164,7 @@
     selQuote = "";
     selAnchor = null;
     activeAnnoId = "";
-    if (sidePanelMode) noteEditorOpen = true;
-    else {
-      railOpen = true;
-      railTab = "notes";
-    }
+    revealAnnoPanel();
     window.getSelection()?.removeAllRanges();
   }
 
@@ -2183,6 +2316,7 @@
       {#each modalSpec.actions as act}<button
           type="button"
           class={act.kind || "secondary"}
+          disabled={modalOkDisabled(act)}
           onclick={() => closeModal(act.value)}
         >
           {act.label}
@@ -2197,11 +2331,13 @@
       <summary class="ghost btn-sm" aria-label="后台任务队列">
         {@html icon("tasks", 14)}{#if showLabel}
           任务{/if}{#if activeJobs.length}<span class="badge-count">{activeJobs.length}</span>{/if}
+        <!-- prettier-ignore -->
+        {#if failedJobs.length}<span class="badge-count is-failed">{failedJobs.length}</span>{/if}
       </summary>
       <div class="menu-panel" style="min-width:250px">
         {#each [...activeJobs, ...failedJobs] as j (j.id)}
           {@const ep = allEpisodes.find((e) => e.id === j.episodeId)}
-          <div class="task-row">
+          <div class="task-row" class:is-failed={isFailed(j.state)}>
             <div class="task-row-head">
               <strong>
                 {ep ? `P${ep.page} · ${ep.title}` : j.kind}
@@ -2214,7 +2350,8 @@
                   重试
                 </button>{/if}
             </div>
-            <span class="hint">{j.stage}</span>
+            <span class="hint">{jobMeta(j)}</span>
+            {#if j.error}<span class="danger">{j.error.slice(0, 80)}</span>{/if}
           </div>
         {/each}
       </div>
@@ -2319,6 +2456,48 @@
   >
     {@html icon(resolvedDark ? "sun" : "moon", 15)}
   </button>
+{/snippet}
+
+{#snippet epTab(id: EpisodeTab, label: string, before?: () => void, count = 0)}
+  <button
+    role="tab"
+    aria-selected={episodeTab === id}
+    class:active={episodeTab === id}
+    onclick={() => {
+      before?.();
+      episodeTab = id;
+    }}
+  >
+    {label}{#if count}<span class="badge-count">{count}</span>{/if}
+  </button>
+{/snippet}
+
+{#snippet tocList(base: number, step: number, markActive: boolean)}
+  {#each headings as heading, index}
+    {@const sm =
+      heading.level === sectionLevel ? currentNote?.sectionMarks?.[heading.text] : undefined}
+    <div class="toc-row">
+      <button
+        class:active={markActive && index === activeHeadingIdx}
+        title={heading.text}
+        style:padding-left={`${base + (heading.level - 1) * step}px`}
+        onclick={() => scrollHeading(index)}
+      >
+        {heading.text}
+      </button>
+      {#if heading.level === sectionLevel && currentNote}
+        <button
+          type="button"
+          class="sec-mark"
+          data-sec={sm || ""}
+          title="标记本节：存疑 / 已懂"
+          onclick={() => toggleSectionMark(heading.text)}
+        >
+          {sm === "ok" ? "✓" : sm === "doubt" ? "?" : "○"}
+        </button>
+      {/if}
+    </div>
+  {/each}
 {/snippet}
 
 {#snippet banner(title: string, desc: string, label: string, cls: string, onclick: () => void)}
@@ -2467,8 +2646,10 @@
             <p class="hint">生成带时间戳、关键帧画面、随堂自测与记忆闪卡的结构化笔记。</p>
             <ol class="steps" aria-label="生成笔记的步骤">
               <li><span>01</span>载入视频</li>
-              <li><span>02</span>{settings.model.mode === "omni" ? "准备素材" : "准备文字稿"}</li>
-              <li><span>03</span>生成笔记</li>
+              {#each noteSteps as [n, label, tab]}
+                <!-- prettier-ignore -->
+                <li><span>{n}</span><button type="button" class="step-link" onclick={() => goStep(tab)}>{label}</button></li>
+              {/each}
             </ol>
             <form
               onsubmit={(e) => {
@@ -2486,10 +2667,11 @@
                   placeholder="粘贴 B 站链接、b23.tv 短链或 BV 号…"
                   required
                 />
-                <button class="primary btn-lg" disabled={busy || !link.trim()}>
+                <button class="primary btn-lg" disabled={busy || !link.trim() || !!linkProblem}>
                   {busy ? "正在载入…" : "载入视频"}
                 </button>
               </div>
+              {#if linkProblem}<small class="danger">{linkProblem}</small>{/if}
               <small class="hint">
                 也可在 B 站播放页点击浏览器工具栏「KeJi Note」图标自动载入。
               </small>
@@ -2514,6 +2696,8 @@
                       <strong>
                         {item.ep?.title || item.primary.title}{#each item.notes as n}<span
                             class="kind-tag"
+                            class:is-failed={isFailed(n.state)}
+                            title={isFailed(n.state) ? "生成失败，打开后可重试" : undefined}
                           >
                             {labels[n.kind]}
                           </span>{/each}
@@ -2661,7 +2845,8 @@
                   disabled={busy}
                   style="flex:1 1 240px"
                 />
-                <button class="primary btn-sm" disabled={busy}>{busy ? "载入中…" : "载入"}</button>
+                <!-- prettier-ignore -->
+                <button class="primary btn-sm" disabled={busy || !!linkProblem}>{busy ? "载入中…" : "载入"}</button>
                 <button
                   class="secondary btn-sm"
                   type="button"
@@ -2674,6 +2859,7 @@
                   取消
                 </button>
               </div>
+              {#if linkProblem}<small class="danger">{linkProblem}</small>{/if}
               {@render openTabChips("已打开：")}
             </form>
           {/if}
@@ -2702,51 +2888,17 @@
           {/if}
 
           <div class="tabs" role="tablist" aria-label="学习功能区">
-            <button
-              role="tab"
-              aria-selected={episodeTab === "notes"}
-              class:active={episodeTab === "notes"}
-              onclick={() => (episodeTab = "notes")}
-            >
-              笔记
-            </button>
-            <button
-              role="tab"
-              aria-selected={episodeTab === "transcript"}
-              class:active={episodeTab === "transcript"}
-              onclick={() => (episodeTab = "transcript")}
-            >
-              {sidePanelMode ? "字幕" : "字幕与文字稿"}
-              {transcript ? `(${transcript.segments.length})` : "(无)"}
-            </button>
-            <button
-              role="tab"
-              aria-selected={episodeTab === "assistant"}
-              class:active={episodeTab === "assistant"}
-              onclick={() => {
-                assistantTask = "ask";
-                episodeTab = "assistant";
-              }}
-            >
-              {sidePanelMode ? "助教" : "AI 助教"}
-            </button>
-            <button
-              role="tab"
-              aria-selected={episodeTab === "quiz"}
-              class:active={episodeTab === "quiz"}
-              onclick={() => (episodeTab = "quiz")}
-            >
-              {sidePanelMode ? "自测" : "随堂自测"}
-            </button>
-            <button
-              role="tab"
-              aria-selected={episodeTab === "cards"}
-              class:active={episodeTab === "cards"}
-              onclick={() => (episodeTab = "cards")}
-            >
-              {sidePanelMode ? "闪卡" : "记忆闪卡"}
-              {currentDueCount ? `(${currentDueCount})` : ""}
-            </button>
+            {@render epTab("notes", "笔记")}
+            <!-- prettier-ignore -->
+            {@render epTab("transcript", sidePanelMode ? "字幕" : "字幕与文字稿", undefined, transcript?.segments.length ?? 0)}
+            {@render epTab(
+              "assistant",
+              sidePanelMode ? "助教" : "AI 助教",
+              () => (assistantTask = "ask"),
+            )}
+            {@render epTab("quiz", sidePanelMode ? "自测" : "随堂自测")}
+            <!-- prettier-ignore -->
+            {@render epTab("cards", sidePanelMode ? "闪卡" : "记忆闪卡", undefined, currentDueCount)}
           </div>
 
           {#if episodeTab === "notes"}
@@ -2764,6 +2916,13 @@
                     selectedKind
                   ]}，生成后支持随时编辑与复习。
                 </p>
+                {#if noteJob && isFailed(noteJob.state)}
+                  <p class="danger" style="margin:0 0 10px">
+                    {noteFailText}
+                    <!-- prettier-ignore -->
+                    <button class="ghost btn-sm" onclick={() => navigate("settings")}>去检查模型设置</button>
+                  </p>
+                {/if}
                 <div class="checklist">
                   <div class="check-item">
                     <span>模型连接：{hasModel ? "已配置" : "未配置"}</span>
@@ -2797,11 +2956,9 @@
                   {/if}
                 </div>
                 <div class="toolbar">
-                  {#if noteJob && ["partial", "failed", "interrupted"].includes(noteJob.state)}
+                  {#if noteJob?.completed && isFailed(noteJob.state)}
                     <button class="primary" disabled={busy} onclick={() => retryJob(noteJob!)}>
-                      从断点继续重试{noteJob.completed
-                        ? `（已保留 ${noteJob.completed}/${noteJob.total || noteJob.completed}）`
-                        : ""}
+                      {retryKeepText}
                     </button>
                     <button
                       class="secondary"
@@ -2813,10 +2970,10 @@
                   {:else}
                     <button
                       class="primary"
-                      disabled={busy || !canQueueNote}
-                      onclick={() => queueNote()}
+                      disabled={busy || (!retryNote && !canQueueNote)}
+                      onclick={() => (retryNote ? retryJob(noteJob!) : queueNote())}
                     >
-                      生成{labels[selectedKind]}
+                      {retryNote ? "重试生成" : `生成${labels[selectedKind]}`}
                     </button>
                   {/if}
                   <button class="secondary" onclick={() => (showPreview = false)}>手动编辑</button>
@@ -2864,32 +3021,7 @@
                     <details class="menu toc-menu" use:clampMenu>
                       <summary class="secondary btn-sm">{@html icon("toc", 14)} 目录</summary>
                       <div class="menu-panel">
-                        {#each headings as heading, index}
-                          {@const sm =
-                            heading.level === sectionLevel
-                              ? currentNote?.sectionMarks?.[heading.text]
-                              : undefined}
-                          <div class="toc-row">
-                            <button
-                              title={heading.text}
-                              style:padding-left={`${10 + (heading.level - 1) * 12}px`}
-                              onclick={() => scrollHeading(index)}
-                            >
-                              {heading.text}
-                            </button>
-                            {#if heading.level === sectionLevel && currentNote}
-                              <button
-                                type="button"
-                                class="sec-mark"
-                                data-sec={sm || ""}
-                                title="标记本节：存疑 / 已懂"
-                                onclick={() => toggleSectionMark(heading.text)}
-                              >
-                                {sm === "ok" ? "✓" : sm === "doubt" ? "?" : "○"}
-                              </button>
-                            {/if}
-                          </div>
-                        {/each}
+                        {@render tocList(10, 12, false)}
                       </div>
                     </details>
                   {/if}
@@ -3147,33 +3279,7 @@
                           : "点击右侧 ○ 标记本节：? 存疑 · ✓ 已懂"}
                       </p>
                       <div class="rail-toc" role="navigation" aria-label="章节大纲">
-                        {#each headings as heading, index}
-                          {@const sm =
-                            heading.level === sectionLevel
-                              ? currentNote?.sectionMarks?.[heading.text]
-                              : undefined}
-                          <div class="toc-row">
-                            <button
-                              class:active={index === activeHeadingIdx}
-                              title={heading.text}
-                              style:padding-left={`${8 + (heading.level - 1) * 10}px`}
-                              onclick={() => scrollHeading(index)}
-                            >
-                              {heading.text}
-                            </button>
-                            {#if heading.level === sectionLevel && currentNote}
-                              <button
-                                type="button"
-                                class="sec-mark"
-                                data-sec={sm || ""}
-                                title="标记本节：存疑 / 已懂"
-                                onclick={() => toggleSectionMark(heading.text)}
-                              >
-                                {sm === "ok" ? "✓" : sm === "doubt" ? "?" : "○"}
-                              </button>
-                            {/if}
-                          </div>
-                        {/each}
+                        {@render tocList(8, 10, true)}
                       </div>
                     {:else if effectiveRailTab === "notes"}
                       {@render annoRail(isFeishuRail)}
@@ -3307,6 +3413,7 @@
                 {transcript}
                 {episode}
                 modelMode={settings.model.mode}
+                modelProvider={settings.model.provider}
                 {renderMarkdown}
                 onNotify={(t) => (message = t)}
                 onTimeLink={enhancePreview}
@@ -3329,6 +3436,7 @@
             cards={allCards}
             {jobs}
             episodes={allEpisodes}
+            notes={allNotes}
             {hasModel}
             hasTranscript={!!transcript}
             hasNote={!!currentNote && isNoteComplete(currentNote)}
@@ -3342,11 +3450,19 @@
             onConfirmAction={confirmAction}
             onBadge={notifyBadge}
             onDraftCard={draftCardModal}
-            onAskAssistant={(prompt) => {
+            onAskAssistant={async (prompt, epId) => {
+              // 全库复习的卡片可能属于其他讲：先切到卡片所属讲，助教才有正确素材
+              if (epId && (view !== "episode" || epId !== episode?.id)) {
+                if (!(await flushNote()) || !(await flushTranscript())) return;
+                await openWorkspaceInPlace(epId);
+                fromLibrary = false;
+                view = "episode";
+              }
               assistantDraft = { task: "ask", text: prompt, auto: true };
               episodeTab = "assistant";
             }}
             onGoTranscript={() => (episodeTab = "transcript")}
+            onExit={exitDueCards}
             onGoSettings={() => navigate("settings")}
             onGoCards={() => (episodeTab = "cards")}
             onConfirmCardsMode={confirmCardsMode}
@@ -3365,33 +3481,18 @@
           {transcriptEpIds}
           {settings}
           {busy}
-          {syncConflicts}
-          {recoveryPoints}
-          {mediaStats}
-          mediaAssetCount={mediaAssets.length}
           {labels}
           {markLabels}
-          {formatBytes}
           {clampMenu}
-          downloadFile={download}
           onOpenEpisode={(ep, kind, tab) => void openEpisodeTarget(ep, kind, tab || "notes", true)}
           onOpenDueCards={openDueCards}
-          onGoSettingsStorage={() => {
-            settingsGroup = "storage";
-            void navigate("settings");
-          }}
-          onSyncNow={syncNow}
-          onExportBackup={exportBackup}
-          onImportBackup={importBackup}
-          onRestoreLatestRevision={restoreLatestRevision}
-          onRestoreSnapshot={restoreSnapshot}
           onExportNoteZip={(note) =>
             void run(async () =>
               download(`${note.title}.zip`, await noteZip(note), "application/zip"),
             )}
-          onClearMediaCache={clearMediaCache}
           onRenameEpisodeNote={(note) => void renameLibraryNote(note)}
-          onDeleteEpisodeNotes={(ep, epNotes) => void deleteEpisodeNotes(ep, epNotes)}
+          onDeleteEpisode={(ep, noteCount) => void deleteEpisode(ep, noteCount)}
+          onDeleteCourseNotes={(bvid, courseTitle) => void deleteCourseNotes(bvid, courseTitle)}
           onNotify={(t) => (message = t)}
         />
       {:else if view === "settings"}
@@ -3406,14 +3507,23 @@
           {mediaEpisodeCount}
           mediaAssetCount={mediaAssets.length}
           {formatBytes}
+          {localCounts}
+          {syncConflicts}
+          {recoveryPoints}
+          {lastSyncAt}
           onApplyTheme={applyTheme}
           onSave={persistSettings}
           onTestModel={testModel}
           onTestAsr={testAsr}
           onTestWebdav={testWebdav}
+          onSyncNow={syncNow}
           onExportBackup={exportBackup}
           onImportBackup={importBackup}
           onClearMediaCache={clearMediaCache}
+          onClearLocalData={clearLocalData}
+          onRestoreLatestRevision={() => void restoreLatestRevision()}
+          onRestoreSnapshot={(s) => void restoreSnapshot(s)}
+          downloadFile={download}
           onClearMessage={() => (message = "")}
         />
       {/if}

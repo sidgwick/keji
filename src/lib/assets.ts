@@ -2,21 +2,24 @@ import JSZip from "jszip";
 import { db } from "./db";
 import type { Note } from "./types";
 
-export async function addImage(file: Blob): Promise<string> {
+export async function addImage(file: Blob, episodeId?: string): Promise<string> {
   if (!["image/png", "image/jpeg", "image/webp"].includes(file.type))
     throw new Error("只支持 PNG、JPEG、WebP 图片。");
   const bytes = await file.arrayBuffer();
   const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
     .map((value) => value.toString(16).padStart(2, "0"))
     .join("");
-  const existing = await db.assets.where("digest").equals(digest).first();
-  if (existing) return existing.id;
+  // 同一张图只与本讲自己的副本合并：复用别讲的副本会让那张图随别人一起被删掉。
+  const same = await db.assets.where("digest").equals(digest).toArray();
+  const reuse = same.find((item) => item.episodeId === episodeId);
+  if (reuse) return reuse.id;
   const id = crypto.randomUUID();
   await db.assets.put({
     id,
     blob: new Blob([bytes], { type: file.type }),
     mime: file.type,
     digest,
+    ...(episodeId && { episodeId }),
   });
   return id;
 }

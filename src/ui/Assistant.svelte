@@ -1,12 +1,12 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { icon } from "./icons";
-  import { chat, type ChatTurn, type Content } from "../lib/model";
+  import { chat, mediaSupport, modeAllowed, type ChatTurn, type Content } from "../lib/llm";
   import { getModelConfig } from "../lib/settings";
   import { db, saveNote } from "../lib/db";
   import { keyframes, mediaClip } from "../lib/media";
-  import { clock, inlineStamp, parseClock } from "../lib/subtitles";
-  import type { ChatMessage, Episode, Mode, Note, Transcript } from "../lib/types";
+  import { clock, parseClock, stamped } from "../lib/subtitles";
+  import type { ChatMessage, ChatProviderId, Episode, Mode, Note, Transcript } from "../lib/types";
 
   type DiffLine = { kind: "ctx" | "add" | "del"; text: string };
   type Draft = { task: "ask" | "feynman" | "revise"; text: string; auto?: boolean } | null;
@@ -15,6 +15,7 @@
   export let transcript: Transcript | undefined;
   export let episode: Episode;
   export let modelMode: Mode = "text";
+  export let modelProvider: ChatProviderId = "openai";
   export let noteKindLabel = "笔记";
   export let headings: string[] = [];
   export let siblingNotes: { episodeId: string; label: string; markdown: string }[] = [];
@@ -33,6 +34,8 @@
     revise: "说明修订要求，例如：补充关键对比表、压缩冗长段落…",
   };
   const modeRank: Record<Mode, number> = { text: 0, image: 1, video: 2, omni: 3 };
+  $: support = mediaSupport(modelProvider);
+  $: allows = (m: Mode) => modeAllowed(m, support);
 
   let mode: Mode = "text";
   let mediaStart = 0;
@@ -54,9 +57,7 @@
     maxChars = 12000,
   ): string {
     if (!tr?.segments.length) return "暂无";
-    const lines = tr.segments.map(
-      (s) => `${s.start !== undefined ? `${inlineStamp(s.start)} ` : ""}${s.text}`,
-    );
+    const lines = tr.segments.map((s) => stamped(s.start, s.text));
     const full = lines.join("\n");
     if (full.length <= maxChars) return full;
     const tokens = [
@@ -141,7 +142,10 @@
       : []),
     "本讲最容易混淆的概念和关键边界有哪些？",
   ].slice(0, 3);
-  $: if (modeRank[mode] > modeRank[modelMode]) mode = modelMode;
+  $: usableMode = (["omni", "video", "image", "text"] as Mode[]).find(
+    (m) => modeRank[m] <= modeRank[modelMode] && allows(m),
+  )!;
+  $: if (modeRank[mode] > modeRank[usableMode]) mode = usableMode;
   $: diffLines = candidate && note?.markdown ? lineDiff(note.markdown, candidate) : [];
   $: if (draft) void consumeDraft(draft);
 
@@ -150,8 +154,17 @@
       `${episode.id}:ask`,
       `${episode.id}:feynman`,
     ]);
-    threads = { ask: askRow?.messages || [], feynman: feynmanRow?.messages || [] };
+    // 合并而非覆盖：挂载期间可能已有新消息（如复习页「问助教」自动发送），直接赋值会丢掉它们
+    threads = {
+      ask: [...(askRow?.messages || []), ...threads.ask],
+      feynman: [...(feynmanRow?.messages || []), ...threads.feynman],
+    };
   });
+
+  // prettier-ignore
+  $: materials = [note?.markdown.trim() && `笔记（${noteKindLabel}）`, transcript?.segments.length && "文字稿"];
+  $: materialText =
+    materials.filter(Boolean).join("＋") || "暂无笔记与文字稿，建议先到课程页准备素材";
 
   async function consumeDraft(d: NonNullable<Draft>) {
     task = d.task;
@@ -262,13 +275,13 @@
           const urls = await keyframes(episode, [start + 5, start + 15, start + 25]);
           lastContent = [
             { type: "text", text: desc },
-            ...urls.map((url) => ({ type: "image_url" as const, image_url: { url } })),
+            ...urls.map((url) => ({ type: "image" as const, url })),
           ];
         } else {
           const videoUrl = await mediaClip(episode, start, end, activeMode === "omni");
           lastContent = [
             { type: "text", text: desc },
-            { type: "video_url", video_url: { url: videoUrl, fps: 1 } },
+            { type: "video", url: videoUrl, fps: 1 },
           ];
         }
       }
@@ -294,30 +307,22 @@
               },
             ];
       const sysPrompt = `${instruction}不要编造来源。${activeMode === "omni" ? "以视频中的画面和声音为依据；文字稿可能为空。" : ""}`;
-      const result = await chat(config, sysPrompt, payload, signal, (partial) => {
+      const setLast = (text: string) => {
         if (activeTask === "revise") {
-          candidate = partial;
-        } else {
-          threads = {
-            ...threads,
-            [activeTask]: threads[activeTask].map((m, i, a) =>
-              i === a.length - 1 ? { ...m, text: partial } : m,
-            ),
-          };
+          candidate = text;
+          return;
         }
-      });
-      if (activeTask === "revise") {
-        candidate = result;
-        reviseTab = "diff";
-      } else {
         threads = {
           ...threads,
           [activeTask]: threads[activeTask].map((m, i, a) =>
-            i === a.length - 1 ? { ...m, text: result } : m,
+            i === a.length - 1 ? { ...m, text } : m,
           ),
         };
-        saveThread(activeTask);
-      }
+      };
+      const result = await chat(config, sysPrompt, payload, signal, setLast);
+      setLast(result);
+      if (activeTask !== "revise") saveThread(activeTask);
+      else reviseTab = "diff";
     } catch (cause) {
       if (activeTask !== "revise") {
         const list = threads[activeTask];
@@ -531,7 +536,9 @@
       </label>
       {#if task !== "feynman"}
         <div class="toolbar">
-          <span class="hint">素材：</span>
+          <span class="hint">
+            素材：{materialText}
+          </span>
           <select
             id="assistant-mode"
             name="assistant-mode"
@@ -540,8 +547,14 @@
             style="width:auto;min-height:var(--h-sm)"
           >
             {#each [["text", "文字稿"], ["image", "文字稿＋关键帧"], ["video", "文字稿＋无声视频"], ["omni", "原始音视频"]] as const as [v, l]}
-              <option value={v} disabled={modeRank[v] > modeRank[modelMode]}>
-                {l}{modeRank[v] > modeRank[modelMode] ? "（需更高模型能力）" : ""}
+              <option value={v} disabled={modeRank[v] > modeRank[modelMode] || !allows(v)}>
+                {l}{modeRank[v] > modeRank[modelMode]
+                  ? "（需更高模型能力）"
+                  : allows(v)
+                    ? ""
+                    : v === "image"
+                      ? "（当前模型未确认支持图片）"
+                      : "（当前地址不支持视频）"}
               </option>
             {/each}
           </select>

@@ -38,9 +38,12 @@ export default defineBackground(() => {
       .finally(() => (opening = undefined));
     await opening;
   }
-  void browser.offscreen.hasDocument().then(async (exists) => {
-    if (!exists) await interruptJobs();
-  });
+  // SW 空闲休眠后被入队消息唤醒时也会重跑启动代码，此刻新任务已写入，不能清队列
+  const recover = async () => {
+    if (!(await browser.offscreen.hasDocument())) await interruptJobs();
+  };
+  browser.runtime.onStartup.addListener(recover);
+  browser.runtime.onInstalled.addListener(recover);
   const workspaceUrl = browser.runtime.getURL("/workspace.html");
   async function updateDueBadge() {
     const now = Date.now();
@@ -52,6 +55,25 @@ export default defineBackground(() => {
       .catch(() => {});
   }
   void updateDueBadge();
+  // 每日一条到期提醒，默认关；9 点后、同一本地日只发一次
+  async function maybeNotifyDue(count: number) {
+    const when = new Date().setHours(9, 0, 0, 0);
+    if (!count || Date.now() < when) return;
+    const meta = await db.sync.get("due-notify");
+    if ((meta?.updatedAt ?? 0) >= when) return;
+    await db.sync.put({ id: "due-notify", updatedAt: Date.now() });
+    await browser.notifications
+      .create("due-digest", {
+        type: "basic",
+        iconUrl: browser.runtime.getURL("/icon/128.png"),
+        title: "课记 · 今日复习",
+        message: `有 ${count} 张闪卡到期待复习，点击进入复习。`,
+      })
+      .catch(() => {});
+  }
+  browser.notifications?.onClicked.addListener((id) => {
+    if (id === "due-digest") void openWorkspaceTab("?view=due-cards");
+  });
   const disableWorkspaceSidePanel = (tabId?: number, url?: string) => {
     if (tabId && url?.startsWith(workspaceUrl))
       void browser.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
@@ -80,7 +102,14 @@ export default defineBackground(() => {
   browser.alarms.onAlarm.addListener(async (alarm) => {
     if (alarm.name !== "auto-sync") return;
     await updateDueBadge();
-    const config = (await getSettings()).webdav;
+    const settings = await getSettings();
+    if (settings.study.dailyNotify) {
+      const now = Date.now();
+      // prettier-ignore
+      const due = (await db.cards.toArray()).filter((c) => !c.deleted && !c.suspended && c.dueAt <= now);
+      await maybeNotifyDue(due.length);
+    }
+    const config = settings.webdav;
     if (!config.auto || !config.url) return;
     if (
       await db.jobs

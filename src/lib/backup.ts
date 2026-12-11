@@ -1,6 +1,16 @@
 import { db, type Revision } from "./db";
-import { decodeBase64, encodeBase64 } from "./encoding";
-import type { ChatThread, Episode, Note, Quiz, Review, StudyCard, Transcript } from "./types";
+import { encodeBase64 } from "./encoding";
+import { normalizeSettings, sanitizeSettings } from "./settings";
+import type {
+  ChatThread,
+  Episode,
+  Note,
+  Quiz,
+  Review,
+  Settings,
+  StudyCard,
+  Transcript,
+} from "./types";
 
 export type Snapshot = {
   version: 1;
@@ -13,7 +23,14 @@ export type Snapshot = {
   cards: StudyCard[];
   reviews: Review[];
   chats: ChatThread[];
-  assets: { id: string; mime: string; digest: string; data: string }[];
+  assets: { id: string; mime: string; digest: string; data: string; episodeId?: string }[];
+  settings?: Settings;
+  theme?: "auto" | "light" | "dark";
+};
+export type CaptureOptions = {
+  settings?: Settings;
+  includeSecrets?: boolean;
+  theme?: Snapshot["theme"];
 };
 export const snapshotNames = [
   "episodes",
@@ -27,13 +44,14 @@ export const snapshotNames = [
   "assets",
 ] as const;
 
-export async function capture(): Promise<Snapshot> {
+export async function capture(options?: CaptureOptions): Promise<Snapshot> {
   const assets = await Promise.all(
     (await db.assets.filter((item) => !item.mediaType).toArray()).map(async (item) => ({
       id: item.id,
       mime: item.mime,
       digest: item.digest,
       data: encodeBase64(new Uint8Array(await item.blob.arrayBuffer())),
+      ...(item.episodeId && { episodeId: item.episodeId }),
     })),
   );
   return {
@@ -48,6 +66,10 @@ export async function capture(): Promise<Snapshot> {
     reviews: await db.reviews.toArray(),
     chats: await db.chats.toArray(),
     assets,
+    ...(options?.settings && {
+      settings: sanitizeSettings(options.settings, !!options.includeSecrets),
+      ...(options.theme && { theme: options.theme }),
+    }),
   };
 }
 
@@ -72,6 +94,9 @@ export function validateSnapshot(value: unknown): Snapshot {
   for (const asset of data.assets as Snapshot["assets"])
     if (typeof asset.data !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(asset.data))
       throw new Error("备份中的图片无效。");
+  if (data.settings !== undefined) data.settings = normalizeSettings(data.settings);
+  if (data.theme !== undefined && !["auto", "light", "dark"].includes(data.theme as string))
+    throw new Error("备份中的主题设置无效。");
   return data as Snapshot;
 }
 
@@ -86,7 +111,8 @@ export async function importSnapshot(
     id: i.id,
     mime: i.mime,
     digest: i.digest,
-    blob: new Blob([decodeBase64(i.data)], { type: i.mime }),
+    blob: new Blob([Uint8Array.from(atob(i.data), (c) => c.charCodeAt(0))], { type: i.mime }),
+    ...(i.episodeId && { episodeId: i.episodeId }),
   }));
   const tables = snapshotNames.map((name) => db.table(name));
   await db.transaction("rw", [...tables, db.sync], async () => {

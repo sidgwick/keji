@@ -1,3 +1,4 @@
+import { isNoteComplete } from "./learn";
 import type { Episode, Job, Note, NoteKind } from "./types";
 
 export const episodeOfPage = (course: Episode, p: Episode["pages"][number]): Episode => ({
@@ -12,15 +13,7 @@ export const episodeOfPage = (course: Episode, p: Episode["pages"][number]): Epi
 
 export function missingEpisodes(course: Episode, notes: Note[], jobs: Job[], kind?: NoteKind) {
   const noted = new Set(
-    notes
-      .filter(
-        (n) =>
-          !n.deleted &&
-          n.state === "done" &&
-          n.markdown.trim().length > 0 &&
-          (!kind || n.kind === kind),
-      )
-      .map((n) => n.episodeId),
+    notes.filter((n) => isNoteComplete(n) && (!kind || n.kind === kind)).map((n) => n.episodeId),
   );
   const noteKinds = new Map(notes.map((n) => [n.id, n.kind]));
   const active = new Set(

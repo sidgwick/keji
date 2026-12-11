@@ -3,12 +3,18 @@ import { db, saveNote } from "../../lib/db";
 import { addImage } from "../../lib/assets";
 import { getModelConfig, getSettings } from "../../lib/settings";
 import { keyframeBlob, keyframes, mediaClip, speechBatches } from "../../lib/media";
-import { dedupeTranscriptOverlap, sentences, transcribe } from "../../lib/asr";
-import { chat, noteInstruction, transcriptChunks, type Content } from "../../lib/model";
+import { clipCues, dedupeTranscriptOverlap, sentences } from "../../lib/asr";
+import {
+  enforceNoteLimits,
+  markUnverifiedTokens,
+  noteInstruction,
+  transcriptChunks,
+} from "../../lib/markdown";
+import { chat, mediaSupport, modeAllowed, transcribe, type Part } from "../../lib/llm";
 import { generateCards, generateQuiz } from "../../lib/learn";
 import { syncWebdav } from "../../lib/sync";
 import { clock, markSubtitleOverlaps } from "../../lib/subtitles";
-import type { Job } from "../../lib/types";
+import type { Job, Transcript } from "../../lib/types";
 
 let running = false;
 let controller: AbortController | undefined;
@@ -33,7 +39,8 @@ browser.runtime.onMessage.addListener((message) => {
 
 async function stage(job: Job, value: Partial<Job>): Promise<Job> {
   const updated = { ...job, ...value, updatedAt: Date.now() };
-  await db.jobs.put(updated);
+  const { id, ...changes } = updated;
+  if (!(await db.jobs.update(id, changes))) throw new Error("任务记录已被删除，已停止执行。");
   return updated;
 }
 
@@ -53,7 +60,7 @@ async function processAsr(job: Job): Promise<Job> {
   let transcript = job.resultId ? await db.transcripts.get(job.resultId) : undefined;
   if (!transcript) {
     const now = Date.now();
-    transcript = {
+    const created: Transcript = {
       id: crypto.randomUUID(),
       episodeId: episode.id,
       source: "asr",
@@ -62,8 +69,11 @@ async function processAsr(job: Job): Promise<Job> {
       createdAt: now,
       updatedAt: now,
     };
-    await db.transcripts.put(transcript);
-    job = await stage(job, { resultId: transcript.id });
+    job = await db.transaction("rw", db.transcripts, db.jobs, async () => {
+      await db.transcripts.put(created);
+      return stage(job, { resultId: created.id });
+    });
+    transcript = created;
   }
   const report = async (phase: string, text: string, percent?: number) =>
     (job = await stage(job, { phase, percent, stage: text }));
@@ -92,19 +102,7 @@ async function processAsr(job: Job): Promise<Job> {
       batch.padPrev && previous ? dedupeTranscriptOverlap(previous, result.text) : result.text;
     previous = batch.padNext ? result.text : "";
     const estimated = !result.cues.length;
-    const cues = estimated
-      ? sentences(text, batch.start, batch.end)
-      : result.cues.map((c) => ({
-          ...c,
-          start: Math.max(
-            batch.start,
-            Math.min(batch.end, Math.round((batch.from + (c.start ?? 0)) * 100) / 100),
-          ),
-          end: Math.max(
-            batch.start,
-            Math.min(batch.end, Math.round((batch.from + (c.end ?? c.start ?? 0)) * 100) / 100),
-          ),
-        }));
+    const cues = estimated ? sentences(text, batch.start, batch.end) : clipCues(result.cues, batch);
     done = batch.index + 1;
     if (cues.length) found = true;
     transcript = {
@@ -161,12 +159,16 @@ async function processNote(job: Job): Promise<Job> {
     : `${noteInstruction(note.kind, note.customPrompt || "")}${config.prompt?.trim() ? `额外要求：${config.prompt.trim()}` : ""}`;
   const maxChars = Math.max(3000, Math.min(36000, Math.floor(config.contextTokens * 1.4) - 5000));
   const chunks = transcript && !job.mediaOnly ? transcriptChunks(transcript, maxChars) : [];
-  const mediaCount =
-    config.mode === "image"
-      ? Math.ceil(episode.duration / 480)
-      : config.mode === "video" || config.mode === "omni"
-        ? Math.ceil(episode.duration / 30)
-        : 0;
+  const step = config.mode === "image" ? 480 : 30;
+  // 画面相关性闸门：无文字稿时用本讲标题与已有小节主题约束，讲外画面直接丢弃
+  // prettier-ignore
+  const heads = (note.markdown.match(/^## .+$/gm) || []).map((h) => h.slice(3).replace(/\[[\d:]+\]/g, ""));
+  const topics = heads.slice(0, 10).join("、");
+  // prettier-ignore
+  const relevance = chunks.length ? "" : `本讲主题：${episode.title}${topics ? `；已整理小节：${topics}` : ""}。画面须与本讲主题直接相关（课程界面/代码/板书/图表）；无关画面只回复“无有效画面”。`;
+  const mediaCount = modeAllowed(config.mode, mediaSupport(config.provider))
+    ? Math.ceil(episode.duration / step)
+    : 0;
   if (job.mediaOnly && !mediaCount)
     throw new Error("当前模型能力不支持画面分析，请在设置中切换到支持图片或视频的能力。");
   if (!chunks.length && !mediaCount) throw new Error("没有可用素材。");
@@ -200,9 +202,9 @@ async function processNote(job: Job): Promise<Job> {
     index = end;
     job = await stage(job, { parts, completed: parts.length, percent: pct(parts.length) });
   }
+  let skipped = 0;
   for (let i = Math.max(0, parts.length - chunks.length); i < mediaCount; i++) {
     if (cancelled) return cancelledJob(job);
-    const step = config.mode === "image" ? 480 : 30;
     const start = i * step;
     const end = Math.min(episode.duration, start + step);
     job = await stage(job, {
@@ -218,7 +220,7 @@ async function processNote(job: Job): Promise<Job> {
     const hint = chunks.length
       ? `仅供定位画面主题，不要复述文字稿：\n${excerpt.slice(0, 1500)}`
       : excerpt;
-    let content: Content;
+    let content: Part[];
     let mid = 0;
     if (config.mode === "image") {
       const times = Array.from({ length: Math.ceil((end - start) / 60) }, (_, offset) =>
@@ -230,18 +232,18 @@ async function processNote(job: Job): Promise<Job> {
       content = [
         {
           type: "text",
-          text: `时间 ${clock(start)}–${clock(end)} 的课程关键帧（${frameList}）。整理画面代码/板书/图表信息，首选最清晰的板书帧并在首行写 [选帧:N]，不臆测没看见的内容；若仅为讲师人脸或无新信息，只回复“无有效画面”。\n${hint}`,
+          text: `时间 ${clock(start)}–${clock(end)} 的课程关键帧（${frameList}）。整理画面代码/板书/图表信息，首选最清晰的板书帧并在首行写 [选帧:N]，不臆测没看见的内容；若仅为讲师人脸或无新信息，只回复“无有效画面”。${relevance ? `\n${relevance}` : ""}\n${hint}`,
         },
-        ...images.map((url) => ({ type: "image_url" as const, image_url: { url } })),
+        ...images.map((url) => ({ type: "image" as const, url })),
       ];
     } else {
       const url = await mediaClip(episode, start, end, config.mode === "omni");
       content = [
         {
           type: "text",
-          text: `时间 ${clock(start)}–${clock(end)} 的课程视频。${config.mode === "video" ? "视频没有音轨，请结合文字稿整理。" : "请同时理解画面和声音。"}\n${hint}`,
+          text: `时间 ${clock(start)}–${clock(end)} 的课程视频。${config.mode === "video" ? "视频没有音轨，请结合文字稿整理。" : "请同时理解画面和声音。"}${relevance ? `\n${relevance}` : ""}\n${hint}`,
         },
-        { type: "video_url", video_url: { url, fps: 1 } },
+        { type: "video", url, fps: 1 },
       ];
     }
     controller = new AbortController();
@@ -260,9 +262,12 @@ async function processNote(job: Job): Promise<Job> {
     answer = answer.replace(/^\s*\[选帧\s*[:：]\s*\d+\]\s*\n?/gm, "").trim();
     if (config.mode === "image" && answer && !/无有效画面/i.test(answer)) {
       const blob = await keyframeBlob(episode, chosen).catch(() => undefined);
-      if (blob) answer = `${answer}\n\n![课程画面 ${clock(chosen)}](asset:${await addImage(blob)})`;
+      if (blob)
+        answer = `${answer}\n\n![课程画面 ${clock(chosen)}](asset:${await addImage(blob, job.episodeId)})`;
     }
-    parts.push(/无有效画面/i.test(answer) ? "" : answer);
+    const blank = /无有效画面/i.test(answer);
+    parts.push(blank ? "" : answer);
+    if (blank && !job.mediaOnly) skipped += 1;
     job = await stage(job, { parts, completed: parts.length, percent: pct(parts.length) });
   }
   let combined = parts.filter(Boolean).join("\n\n");
@@ -310,17 +315,26 @@ async function processNote(job: Job): Promise<Job> {
     if (groups.length === 1) break;
   }
   if (cancelled) return cancelledJob(job);
-  const markdown = job.mediaOnly ? `${note.markdown.trimEnd()}\n\n${combined}` : combined;
+  const raw = job.mediaOnly ? `${note.markdown.trimEnd()}\n\n${combined}` : combined;
+  const asrText = transcript?.segments.map((s) => s.text).join("\n") ?? "";
+  const checked = markUnverifiedTokens(raw, asrText);
+  const limited = job.mediaOnly
+    ? { markdown: checked, truncated: false }
+    : enforceNoteLimits(checked, note.kind);
+  const markdown = limited.markdown;
   job = await stage(job, { output: markdown, stage: "保存笔记", percent: 99 });
   await saveNote(
     { ...note, markdown, model: config.model, state: "done" },
     job.inputRevision ?? note.revision,
     job.id,
   );
+  const estimatedCues = transcript?.estimated ? "；时间轴为分段估算，导出字幕前请校对" : "";
   return stage(job, {
     state: "done",
     percent: 100,
-    stage: job.mediaOnly ? "画面分析已补充" : "笔记已生成",
+    stage: job.mediaOnly
+      ? "画面分析已补充"
+      : `笔记已生成${limited.truncated ? "（超出篇幅上限，已截断并标注）" : ""}${skipped ? `，有 ${skipped} 段画面未提取到有效信息` : ""}${estimatedCues}`,
   });
 }
 
@@ -371,11 +385,12 @@ async function drain() {
       if (!next) break;
       activeId = next.id;
       cancelled = false;
-      let job = await stage(next, {
-        state: "running",
-        stage: next.kind === "asr" ? "正在准备本节音轨…" : "准备素材",
-      });
+      let job = next;
       try {
+        job = await stage(next, {
+          state: "running",
+          stage: next.kind === "asr" ? "正在准备本节音轨…" : "准备素材",
+        });
         if (job.kind === "asr") job = await processAsr(job);
         else if (job.kind === "note") job = await processNote(job);
         else if (job.kind === "quiz" || job.kind === "cards") job = await processStudy(job);
@@ -384,14 +399,16 @@ async function drain() {
           job = await stage(job, { state: "done", stage: "同步完成" });
         } else throw new Error("此任务类型尚未接入执行器。");
       } catch (error) {
-        const latest = (await db.jobs.get(job.id)) ?? job;
+        const latest = await db.jobs.get(job.id);
+        if (!latest) continue;
         const isCancelled = cancelled || latest.state === "cancelled";
         const state = isCancelled ? "cancelled" : latest.completed ? "partial" : "failed";
         const reason = (error instanceof Error ? error.message : String(error)).replace(
           /^Error:\s*/i,
           "",
         );
-        job = await stage(latest, {
+        // 任务行已被删除时 stage 会抛错，此时不再写回；但笔记状态写入失败必须暴露。
+        const kept = await stage(latest, {
           state,
           phase: latest.kind === "asr" ? (isCancelled ? "已停止转写" : "转写失败") : undefined,
           percent: undefined,
@@ -406,8 +423,8 @@ async function drain() {
                   : "已停止转写"
                 : `转写失败：${reason}${latest.completed ? "（已保留前面识别到的文字）" : ""}`,
           error: isCancelled ? undefined : reason,
-        });
-        if (latest.kind === "note" && latest.noteId)
+        }).catch(() => null);
+        if (kept && latest.kind === "note" && latest.noteId)
           await db.notes.update(latest.noteId, { state, updatedAt: Date.now() });
       } finally {
         cancelled = false;

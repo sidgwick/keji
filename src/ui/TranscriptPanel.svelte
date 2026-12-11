@@ -2,7 +2,7 @@
   import { icon } from "./icons";
   import TranscriptionBar from "./TranscriptionBar.svelte";
   import { clock, parseSubtitle } from "../lib/subtitles";
-  import type { Job, Segment, Transcript } from "../lib/types";
+  import { type Job, type Segment, type Transcript, isBusy } from "../lib/types";
 
   export let transcript: Transcript | undefined;
   export let asrJob: Job | undefined;
@@ -46,7 +46,6 @@
   let editingCueValue = "";
   let cueTextArea: HTMLTextAreaElement;
 
-  const isBusy = (s?: string) => s === "queued" || s === "running";
   const focusOnMount = (node: HTMLInputElement) => {
     node.focus();
     node.select();
@@ -61,6 +60,8 @@
         !cueSearch.trim() || seg.text.toLowerCase().includes(cueSearch.trim().toLowerCase());
       return (!cueReviewOnly || needReview) && matchesSearch;
     });
+
+  const pickFile = () => document.querySelector<HTMLInputElement>("#transcript-file")?.click();
 
   function replayCueText() {
     try {
@@ -179,17 +180,15 @@
         <button class="primary" disabled={busy || isBusy(asrJob?.state)} onclick={onStartAsr}>
           提取音轨并转写
         </button>
-        <button class="secondary" disabled={busy} onclick={onToggleEditor}>手动粘贴</button>
-        <button
-          class="secondary"
-          disabled={busy}
-          onclick={() => document.querySelector<HTMLInputElement>("#transcript-file")?.click()}
-        >
-          导入文件
-        </button>
-        <button class="ghost" disabled={busy} onclick={() => onFetchSubtitle()}>
-          重新检测字幕
-        </button>
+        <details class="menu" use:clampMenu>
+          <summary class="secondary">更多来源</summary>
+          <div class="menu-panel">
+            <button disabled={busy} onclick={onToggleEditor}>手动粘贴文字稿</button>
+            <!-- prettier-ignore -->
+            <button disabled={busy} onclick={pickFile}>导入文件（.srt/.vtt/文本）</button>
+            <button disabled={busy} onclick={() => onFetchSubtitle()}>重新检测平台字幕</button>
+          </div>
+        </details>
       </div>
     </div>
   {:else if !transcript && editorOpen}

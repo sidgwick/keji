@@ -2,15 +2,16 @@
   import { icon } from "./icons";
   import { episodeOfPage } from "../lib/batch";
   import {
-    cardsTsv,
-    isEpisodeMastered,
+    groupByEpisode,
+    isMasteredBy,
     isNoteComplete,
     isStableCard,
     quizSummary,
   } from "../lib/learn";
   import { openAnnoCount } from "../lib/annotations";
-  import { cleanPreviewBody } from "../lib/model";
+  import { cleanPreviewBody } from "../lib/markdown";
   import { clock } from "../lib/subtitles";
+  import { isBusy } from "../lib/types";
   import type { Episode, Note, NoteKind, Quiz, Review, Settings, StudyCard } from "../lib/types";
 
   type StatusFilter = "all" | "unmastered" | "active";
@@ -52,33 +53,15 @@
   export let transcriptEpIds: Set<string>;
   export let settings: Settings;
   export let busy: boolean;
-  export let syncConflicts: { id: string; baseline?: string; updatedAt: number }[];
-  export let recoveryPoints: { id: string; baseline?: string; updatedAt: number }[];
-  export let mediaStats: {
-    total: number;
-    audio: number;
-    video: number;
-    clip: number;
-    combined: number;
-  };
-  export let mediaAssetCount: number;
   export let labels: Record<NoteKind, string>;
   export let markLabels: Record<NonNullable<Note["mark"]>, string>;
-  export let formatBytes: (bytes: number) => string;
   export let clampMenu: (node: HTMLDetailsElement) => { destroy: () => void };
-  export let downloadFile: (name: string, body: string, type: string) => void;
   export let onOpenEpisode: (ep: Episode, kind?: NoteKind, tab?: EpTab) => void;
   export let onOpenDueCards: () => void;
-  export let onGoSettingsStorage: () => void;
-  export let onSyncNow: (dir: "both" | "pull" | "upload") => void;
-  export let onExportBackup: () => void;
-  export let onImportBackup: (file?: File) => void;
-  export let onRestoreLatestRevision: () => void;
-  export let onRestoreSnapshot: (snapshot: string) => void;
   export let onExportNoteZip: (note: Note) => void;
-  export let onClearMediaCache: () => void;
   export let onRenameEpisodeNote: (note: Note) => void;
-  export let onDeleteEpisodeNotes: (ep: Episode, epNotes: Note[]) => void;
+  export let onDeleteEpisode: (ep: Episode, noteCount: number) => void;
+  export let onDeleteCourseNotes: (bvid: string, courseTitle: string) => void;
   export let onNotify: (msg: string) => void;
 
   const kindOrder: NoteKind[] = ["detailed", "summary", "steps", "timeline", "custom"];
@@ -94,16 +77,28 @@
 
   $: episodeById = new Map(allEpisodes.map((ep) => [ep.id, ep]));
   $: activeCards = allCards.filter((c) => !c.suspended);
+  $: notesByEp = groupByEpisode(allNotes);
+  $: cardsByEp = groupByEpisode(activeCards);
+  $: quizByEp = groupByEpisode(allQuizzes);
   $: dueCardCount = activeCards.filter((c) => c.dueAt <= Date.now()).length;
+  // 未来 7 天每日到期卡数（含今天）
+  // prettier-ignore
+  $: weekBuckets = activeCards.reduce((counts, c) => {
+    const d = Math.floor((c.dueAt - new Date().setHours(0, 0, 0, 0)) / 86_400_000);
+    if (d >= 0 && d < 7) counts[d]! += 1;
+    return counts;
+  }, Array.from({ length: 7 }, () => 0) as number[]);
+  // prettier-ignore
+  $: weekText = weekBuckets.map((n, i) => `${["今", "明"][i] ?? `+${i}`} ${n}`).join(" · ");
   $: todayReviews = allReviews.filter((r) => r.at >= new Date().setHours(0, 0, 0, 0)).length;
   $: stableCardCount = activeCards.filter(isStableCard).length;
   $: organizedEpIds = new Set(allNotes.filter(isNoteComplete).map((n) => n.episodeId));
-  $: masteredEpCount = [
-    ...new Set([
-      ...organizedEpIds,
-      ...allNotes.filter((n) => n.mark === "mastered").map((n) => n.episodeId),
-    ]),
-  ].filter((id) => isEpisodeMastered(id, allNotes, allQuizzes)).length;
+  $: markedEpIds = allNotes.filter((n) => n.mark === "mastered").map((n) => n.episodeId);
+  $: masteredCandidates = [...new Set([...organizedEpIds, ...markedEpIds])];
+  // prettier-ignore
+  $: epMastered = (id: string) =>
+    isMasteredBy(notesByEp.get(id) ?? [], quizByEp.get(id)?.[0], cardsByEp.get(id) ?? []);
+  $: masteredEpCount = masteredCandidates.filter(epMastered).length;
 
   $: quizStats = allQuizzes.reduce(
     (acc, q) => {
@@ -119,9 +114,9 @@
 
   $: courseGroups = (() => {
     const studiedSet = new Set<string>([
-      ...allNotes.map((n) => n.episodeId),
+      ...notesByEp.keys(),
       ...transcriptEpIds,
-      ...allQuizzes.map((q) => q.episodeId),
+      ...quizByEp.keys(),
       ...allCards.map((c) => c.episodeId),
     ]);
     const byBvid = new Map<string, { rep: Episode; epIds: Set<string> }>();
@@ -141,14 +136,14 @@
       for (const epId of epIds) {
         const ep = episodeById.get(epId);
         if (!ep) continue;
-        const epNotes = sortNotesByKind(allNotes.filter((n) => n.episodeId === epId));
+        const epNotes = sortNotesByKind(notesByEp.get(epId) ?? []);
         const primaryNote = [...epNotes].sort(
           (a, b) =>
             (isNoteComplete(b) ? 1 : 0) - (isNoteComplete(a) ? 1 : 0) || b.updatedAt - a.updatedAt,
         )[0];
-        const epQuiz = allQuizzes.find((q) => q.episodeId === epId);
+        const epQuiz = quizByEp.get(epId)?.[0];
         const qSum = quizSummary(epQuiz);
-        const epCards = activeCards.filter((c) => c.episodeId === epId);
+        const epCards = cardsByEp.get(epId) ?? [];
         const rawTitle =
           primaryNote?.title && primaryNote.title !== ep.title
             ? primaryNote.title
@@ -170,9 +165,9 @@
           primaryNote,
           displayTitle: cleanTitle(rawTitle),
           mark,
-          mastered: isEpisodeMastered(epId, allNotes, allQuizzes),
+          mastered: isMasteredBy(epNotes, epQuiz, epCards),
           complete: epNotes.some(isNoteComplete),
-          running: epNotes.some((n) => n.state === "queued" || n.state === "running"),
+          running: epNotes.some((n) => isBusy(n.state)),
           openAnnos,
           quizPct:
             qSum && qSum.answered === qSum.total
@@ -184,7 +179,7 @@
           updatedAt,
         });
       }
-      rows.sort((a, b) => a.ep.page - b.ep.page || b.updatedAt - a.updatedAt);
+      rows.sort((a, b) => b.ep.page - a.ep.page || b.updatedAt - a.updatedAt);
       const pages = rep.pages?.length ? rep.pages : [];
       const unstudiedPages = pages.filter((p) => !epIds.has(`${rep.bvid}:${p.cid}`));
       const nextPage = pages.find((p) => !organizedEpIds.has(`${rep.bvid}:${p.cid}`));
@@ -233,7 +228,7 @@
       return;
     }
     const rate = (id: string) => {
-      const sum = quizSummary(allQuizzes.find((q) => q.episodeId === id));
+      const sum = quizSummary(quizByEp.get(id)?.[0]);
       return !sum || sum.answered < sum.total ? -1 : sum.correct / sum.total;
     };
     const targetId = eps.sort((a, b) => rate(a) - rate(b))[0]!;
@@ -272,6 +267,11 @@
       <span>
         {dueCardCount ? "待复习闪卡 · 立即复习 →" : `今日已复习 ${todayReviews} 张 · 进入复习 →`}
       </span>
+      {#if weekBuckets.some(Boolean)}
+        <small class="hint">
+          未来 7 天：{weekText}
+        </small>
+      {/if}
     </button>
     <button
       class="stat-card"
@@ -308,72 +308,9 @@
       <small class="hint">
         {hasActiveFilters
           ? `命中 ${matchedEpCount} / 共 ${totalStudiedCount} 讲`
-          : `共 ${totalStudiedCount} 讲`}
+          : `${courseGroups.length} 门课 · ${totalStudiedCount} 讲 · 已整理 ${organizedEpIds.size}`}
       </small>
     </h2>
-    <details class="menu" use:clampMenu>
-      <summary class="secondary btn-sm">备份与管理 {@html icon("chevron", 13)}</summary>
-      <div class="menu-panel">
-        {#if settings.webdav.url}
-          <button disabled={busy} onclick={() => onSyncNow("both")}>双向同步（WebDAV）</button>
-          <button disabled={busy} onclick={() => onSyncNow("upload")}>上传到远程</button>
-          <button disabled={busy} onclick={() => onSyncNow("pull")}>从远程拉取合并</button>
-        {:else}
-          <button onclick={onGoSettingsStorage}>配置 WebDAV 同步 →</button>
-        {/if}
-        <div class="menu-sep"></div>
-        <button disabled={busy} onclick={onExportBackup}>导出完整备份 (.json)</button>
-        <label class="file">
-          导入完整备份
-          <input
-            id="lib-import"
-            name="lib-import"
-            type="file"
-            accept=".json,application/json"
-            onchange={(e) => onImportBackup(e.currentTarget.files?.[0])}
-          />
-        </label>
-        <button disabled={busy} onclick={onRestoreLatestRevision}>恢复最近被覆盖的笔记</button>
-        <button
-          disabled={!allCards.length}
-          onclick={() =>
-            downloadFile(
-              "KeJi-Note-全部闪卡.tsv",
-              cardsTsv(allCards, allEpisodes),
-              "text/tab-separated-values;charset=utf-8",
-            )}
-        >
-          导出全部闪卡 (.tsv)
-        </button>
-        <div class="menu-sep"></div>
-        <button disabled={busy || !mediaAssetCount} onclick={onClearMediaCache}>
-          清理媒体缓存 · {formatBytes(mediaStats.total)}
-        </button>
-        {#if syncConflicts.length}
-          <p class="menu-note">有 {syncConflicts.length} 份同步冲突：</p>
-          {#each syncConflicts as c}
-            <button
-              onclick={() =>
-                downloadFile(
-                  `同步冲突-${c.updatedAt}.json`,
-                  c.baseline || "",
-                  "application/json;charset=utf-8",
-                )}
-            >
-              下载冲突快照
-            </button>
-            <button disabled={busy || !c.baseline} onclick={() => onRestoreSnapshot(c.baseline!)}>
-              恢复远端快照
-            </button>
-          {/each}
-        {/if}
-        {#each recoveryPoints as p}
-          <button disabled={busy || !p.baseline} onclick={() => onRestoreSnapshot(p.baseline!)}>
-            恢复本机 · {new Date(p.updatedAt).toLocaleDateString("zh-CN")}
-          </button>
-        {/each}
-      </div>
-    </details>
   </div>
 
   <div class="library-filters" class:filters-open={filtersOpen}>
@@ -393,7 +330,7 @@
       {@html icon("filter", 14)} 筛选
     </button>
     <div class="seg-tabs secondary-filter" aria-label="学习状态筛选">
-      {#each [["all", "全部"], ["unmastered", "待掌握"], ["active", "进行中"]] as const as [val, label]}
+      {#each [["all", "全部"], ["active", "进行中"]] as const as [val, label]}
         <button class:active={statusFilter === val} onclick={() => (statusFilter = val)}>
           {label}
         </button>
@@ -440,19 +377,34 @@
                 讲 · 最近更新 {new Date(course.latestAt).toLocaleString("zh-CN")}
               </small>
             </div>
-            {#if course.nextPage}
+            <div class="toolbar">
+              {#if course.nextPage}
+                <button
+                  type="button"
+                  class="secondary btn-sm"
+                  onclick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openCoursePage(course, course.nextPage!);
+                  }}
+                >
+                  续学 P{course.nextPage.page} →
+                </button>
+              {/if}
               <button
                 type="button"
-                class="secondary btn-sm"
+                class="ghost btn-sm danger"
+                disabled={busy}
+                title="删除本课程全部数据"
                 onclick={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  openCoursePage(course, course.nextPage!);
+                  onDeleteCourseNotes(course.bvid, course.title);
                 }}
               >
-                续学 P{course.nextPage.page} →
+                删除本课程（{course.rows.reduce((n, r) => n + r.notes.length, 0)} 篇笔记）
               </button>
-            {/if}
+            </div>
           </div>
           <div class="progress-bar" aria-hidden="true">
             <span
@@ -532,12 +484,10 @@
                   </button>
                   <button onclick={() => onRenameEpisodeNote(row.primaryNote!)}>重命名</button>
                 {/if}
-                {#if row.notes.length}
-                  <div class="menu-sep"></div>
-                  <button class="danger" onclick={() => onDeleteEpisodeNotes(row.ep, row.notes)}>
-                    删除本讲笔记{row.notes.length > 1 ? `（${row.notes.length} 篇）` : ""}
-                  </button>
-                {/if}
+                <div class="menu-sep"></div>
+                <button class="danger" onclick={() => onDeleteEpisode(row.ep, row.notes.length)}>
+                  删除本讲数据
+                </button>
               </div>
             </details>
           </div>

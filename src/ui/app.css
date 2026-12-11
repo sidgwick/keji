@@ -46,8 +46,8 @@
   --accent: #4ab2c9;
   --accent-soft: rgba(74, 178, 201, 0.15);
   --accent-border: rgba(74, 178, 201, 0.36);
-  --btn-bg: #166e83;
-  --btn-bg-hover: #125869;
+  --btn-bg: #1d849c;
+  --btn-bg-hover: #187288;
   --btn-fg: #ffffff;
   --danger: #f07175;
   --danger-soft: rgba(240, 113, 117, 0.14);
@@ -87,7 +87,7 @@ h3 {
   font-weight: 600;
 }
 h1 {
-  font-size: 20px;
+  font-size: 22px;
   line-height: 1.35;
 }
 h2 {
@@ -115,7 +115,8 @@ a:hover {
 }
 .hint {
   color: var(--text-muted);
-  font-size: 13px;
+  font-size: 12.5px;
+  max-width: 60ch;
 }
 .danger {
   color: var(--danger);
@@ -140,6 +141,11 @@ button:disabled {
   cursor: not-allowed;
   opacity: 0.5;
 }
+/* 填色/选项类按钮禁用时保持文字可读，不用整体透明 */
+/* prettier-ignore */
+.primary:disabled, .danger-btn:disabled { opacity: 1; background: var(--surface-2); border-color: var(--border); color: var(--text-muted); }
+/* prettier-ignore */
+.choices button:disabled { opacity: 1; color: var(--text-muted); }
 button:active:not(:disabled) {
   transform: translateY(0.5px);
 }
@@ -238,9 +244,11 @@ select:focus-visible {
   color: var(--text-muted);
   border-radius: 6px;
 }
+.ghost.danger,
 .icon-btn.danger {
   color: var(--danger);
 }
+.ghost.danger:hover:not(:disabled),
 .icon-btn.danger:hover:not(:disabled) {
   background: var(--danger-soft);
   color: var(--danger);
@@ -650,6 +658,12 @@ input[type="range"] {
   background: var(--surface-2);
   font-size: 12.5px;
 }
+/* prettier-ignore */
+.task-row.is-failed { background: var(--danger-soft); border: 1px solid var(--danger-border); }
+/* prettier-ignore */
+.task-row.is-failed .hint { color: var(--danger); }
+/* prettier-ignore */
+.badge-count.is-failed { background: var(--danger); }
 .task-row-head {
   display: flex;
   justify-content: space-between;
@@ -730,6 +744,11 @@ dialog.modal::backdrop {
   gap: 2px 16px;
   border-bottom: 1px solid var(--border);
   margin: 8px 0;
+  /* prettier-ignore */
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--bg);
 }
 .tabs button {
   padding: 8px 2px 9px;
@@ -771,6 +790,10 @@ dialog.modal::backdrop {
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
+/* prettier-ignore */
+:root[data-theme="dark"] .seg-tabs button.active { background: var(--surface-hover); }
+/* prettier-ignore */
+:root[data-theme="dark"] .shell > aside { border-right-color: var(--border-strong); }
 
 .onboarding {
   display: flex;
@@ -789,7 +812,7 @@ dialog.modal::backdrop {
   gap: 2px;
 }
 .empty h2 {
-  font-size: 24px;
+  font-size: 20px;
 }
 .steps {
   display: flex;
@@ -818,6 +841,12 @@ dialog.modal::backdrop {
   font-size: 11.5px;
   flex: none;
 }
+/* prettier-ignore */
+.steps .step-link { font: inherit; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+/* prettier-ignore */
+.danger-zone { border-color: var(--danger-border); }
+/* prettier-ignore */
+.danger-zone h3 { color: var(--danger); }
 .empty form {
   display: grid;
   gap: 8px;
@@ -1083,11 +1112,6 @@ dialog.modal::backdrop {
   align-items: center;
   gap: 2px;
   min-width: 0;
-}
-.anno-add {
-  display: flex;
-  align-items: center;
-  gap: 4px;
 }
 .toc-row > button:first-child {
   flex: 1;
@@ -1369,6 +1393,9 @@ dialog.modal::backdrop {
   background: transparent;
   border-bottom: 1.5px dashed var(--border-strong);
 }
+/* 代码 token 未在文字稿中出现：标黄提醒人工核对，不拦截 */
+/* prettier-ignore */
+.preview mark.tok-unverified { background: color-mix(in srgb, #f5b301 22%, transparent); color: inherit; border-radius: 2px; }
 .preview mark.anno-mark.is-pulse {
   animation: annoPulse 1.2s ease;
 }
@@ -1958,6 +1985,11 @@ dialog.modal::backdrop {
   color: var(--danger);
   font-size: 13.5px;
 }
+/* 解析是中性内容：只有结论行带对错色，正文保持可读 */
+/* prettier-ignore */
+.correct .preview, .incorrect .preview { color: var(--text); }
+/* prettier-ignore */
+.incorrect strong { color: var(--text); }
 
 .cram-banner {
   display: flex;
@@ -1990,6 +2022,9 @@ dialog.modal::backdrop {
   line-height: 1.55;
   max-width: 640px;
 }
+/* 卡面最小高度：翻面与换卡时评分按钮不上下跳动 */
+/* prettier-ignore */
+.study-card > h2, .study-card > .card-rich { min-height: 96px; }
 .card-rich {
   width: 100%;
   max-width: 640px;
@@ -2039,10 +2074,12 @@ dialog.modal::backdrop {
   padding: 6px 8px;
 }
 .rating-btn small {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text-muted);
   font-weight: 400;
 }
+/* prettier-ignore */
+.grade-4 { border-color: color-mix(in srgb, var(--success) 36%, transparent); color: var(--success); }
 .grade-1 {
   border-color: var(--danger-border);
   color: var(--danger);
@@ -2103,7 +2140,7 @@ dialog.modal::backdrop {
   background: var(--accent-soft);
 }
 .stat-card strong {
-  font-size: 18px;
+  font-size: 24px;
 }
 .stat-card span {
   color: var(--text-muted);
@@ -2206,9 +2243,8 @@ dialog.modal::backdrop {
 .library-row:last-child {
   border-bottom: 0;
 }
-.library-row.is-unstudied {
-  opacity: 0.78;
-}
+/* prettier-ignore */
+.library-row.is-unstudied strong { color: var(--text-muted); font-weight: 500; }
 .library-row > button:first-child {
   flex: 1;
   min-width: 0;
@@ -2291,12 +2327,12 @@ dialog.modal::backdrop {
   border-radius: 4px;
   font-size: 11px;
   font-weight: 500;
-}
-.kind-tag {
   background: var(--surface-2);
   border: 1px solid var(--border);
   color: var(--text-muted);
 }
+/* prettier-ignore */
+.kind-tag.is-failed { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
 .mark-pill.star {
   background: var(--warn-soft);
   color: var(--warn);

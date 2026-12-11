@@ -30,6 +30,9 @@ export type AudioBatch = {
 };
 export type SpeechReport = (phase: string, stage: string, percent?: number) => Promise<unknown>;
 
+const mediaId = (episode: Episode, kind: string, from = 0, to?: number) =>
+  `media:${episode.id}:${kind}:${Math.round(from * 1000)}${to === undefined ? "" : `-${Math.round(to * 1000)}`}`;
+
 const cacheAsset = (
   id: string,
   episode: Episode,
@@ -172,16 +175,8 @@ function speechWindows(
   rate: number,
   duration: number,
 ): { start: number; end: number; padPrev: boolean; padNext: boolean }[] {
-  if (
-    !Number.isFinite(duration) ||
-    duration <= 0 ||
-    !channels.length ||
-    !Number.isFinite(rate) ||
-    rate <= 0
-  )
-    return [];
-  const length =
-    Math.min(channels[0]?.length || 0, Math.ceil(duration * rate)) || channels[0]?.length || 0;
+  if (!Number.isFinite(duration) || duration <= 0 || !channels.length) return [];
+  const length = Math.min(channels[0]?.length || 0, Math.ceil(duration * rate));
   if (length <= 0) return [{ start: 0, end: round(duration), padPrev: false, padNext: false }];
   const hop = Math.max(1, Math.floor(rate * FRAME));
   const frames = Math.max(1, Math.ceil(length / hop));
@@ -325,7 +320,7 @@ export const dataUrl = async (blob: Blob) =>
 
 export async function keyframes(episode: Episode, timestamps: number[]): Promise<string[]> {
   const cached = await Promise.all(
-    timestamps.map((t) => db.assets.get(`media:${episode.id}:video:${Math.round(t * 1000)}`)),
+    timestamps.map((t) => db.assets.get(mediaId(episode, "video", t))),
   );
   if (cached.every((item) => item)) return Promise.all(cached.map((item) => dataUrl(item!.blob)));
   const input = new Input({ formats: [MP4], source: await mediaSource(episode, "video") });
@@ -336,7 +331,7 @@ export async function keyframes(episode: Episode, timestamps: number[]): Promise
     const sink = new VideoSampleSink(track);
     const images: string[] = [];
     for (const [index, time] of timestamps.entries()) {
-      const id = `media:${episode.id}:video:${Math.round(time * 1000)}`;
+      const id = mediaId(episode, "video", time);
       if (cached[index]) {
         images.push(await dataUrl(cached[index]!.blob));
         continue;
@@ -364,7 +359,7 @@ export async function keyframes(episode: Episode, timestamps: number[]): Promise
 }
 
 export async function keyframeBlob(episode: Episode, time: number): Promise<Blob | undefined> {
-  const id = `media:${episode.id}:video:${Math.round(time * 1000)}`;
+  const id = mediaId(episode, "video", time);
   const cached = await db.assets.get(id);
   if (cached) return cached.blob;
   await keyframes(episode, [time]);
@@ -424,7 +419,7 @@ export async function mediaClip(
   includeAudio: boolean,
 ): Promise<string> {
   const mediaType = includeAudio ? "combined" : "clip";
-  const id = `media:${episode.id}:${mediaType}:${Math.round(start * 1000)}-${Math.round(end * 1000)}`;
+  const id = mediaId(episode, mediaType, start, end);
   const cached = await db.assets.get(id);
   if (cached) return dataUrl(cached.blob);
   const blob = (await convertMedia(

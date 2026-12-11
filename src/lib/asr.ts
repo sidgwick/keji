@@ -1,20 +1,8 @@
-import type { AsrConfig, Segment } from "./types";
-import { dataUrl, wav, type AudioBatch } from "./media";
-
-type Word = { start: number; end: number; word: string };
-type Payload = {
-  message?: { content?: string | ({ text?: unknown } | null)[] };
-  choices?: { message?: { content?: string | ({ text?: unknown } | null)[] } }[];
-  language?: string;
-  text?: string;
-  words?: Word[];
-  segments?: { start: number; end: number; text: string }[];
-  error?: { message?: string } | string;
-};
-export type AsrResult = { text: string; language: string; cues: Segment[] };
+import type { Word } from "./llm/types";
+import type { Segment } from "./types";
 
 const round = (value: number) => Math.round(value * 100) / 100;
-const joined = (v: string | ({ text?: unknown } | null)[]) =>
+export const joined = (v: string | ({ text?: unknown } | null)[]) =>
   Array.isArray(v) ? v.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("") : v;
 
 export function asrText(value: string): { text: string; language: string } {
@@ -189,7 +177,7 @@ export function dedupeTranscriptOverlap(previous: string, next: string): string 
     .trim();
 }
 
-function readable(words: Word[], offset: number): Segment[] {
+export function readable(words: Word[], offset: number): Segment[] {
   const result: Segment[] = [];
   let group: Word[] = [];
   const flush = (end: number) => {
@@ -227,7 +215,7 @@ function readable(words: Word[], offset: number): Segment[] {
   return result.filter((s) => s.text);
 }
 
-const normalizePrompt = (value: string) =>
+export const normalizePrompt = (value: string) =>
   String(value || "")
     .split(",")
     .map((i) => i.trim())
@@ -236,111 +224,12 @@ const normalizePrompt = (value: string) =>
     .slice(0, 200)
     .replace(/[\s,]+$/, "");
 
-export async function transcribe(
-  batch: AudioBatch,
-  config: AsrConfig,
-  signal: AbortSignal,
-): Promise<AsrResult> {
-  if (!config.url || !config.model) throw new Error("请先配置 ASR 服务地址和模型 ID。");
-  const ollama = /\/api\/chat\/?$/i.test(new URL(config.url).pathname);
-  const chat = /\/chat\/completions\/?(?:[?#]|$)/i.test(config.url);
-  const offset = batch.from ?? batch.start;
-  const prompt = normalizePrompt(config.glossary);
-  const maxTokens = Math.max(96, Math.min(1024, Math.ceil((batch.pcm.length / 16000) * 12)));
-  if (ollama || chat) {
-    const attachment = (await dataUrl(wav(batch.pcm))).split(",")[1]!;
-    const response = await fetch(config.url, {
-      method: "POST",
-      signal,
-      headers: {
-        "Content-Type": "application/json",
-        ...(config.key ? { Authorization: `Bearer ${config.key}` } : {}),
-      },
-      body: JSON.stringify(
-        ollama
-          ? {
-              model: config.model,
-              stream: false,
-              keep_alive: "10m",
-              options: { temperature: 0, num_predict: maxTokens },
-              messages: [
-                ...(prompt ? [{ role: "system", content: prompt }] : []),
-                { role: "user", content: "", images: [attachment] },
-              ],
-            }
-          : {
-              model: config.model,
-              stream: false,
-              temperature: 0,
-              max_tokens: maxTokens,
-              messages: [
-                ...(prompt ? [{ role: "system", content: prompt }] : []),
-                {
-                  role: "user",
-                  content: [
-                    {
-                      type: "input_audio",
-                      input_audio: /aliyuncs\.com/i.test(config.url)
-                        ? { data: `data:audio/wav;base64,${attachment}` }
-                        : { data: attachment, format: "wav" },
-                    },
-                  ],
-                },
-              ],
-            },
-      ),
-    });
-    const payload = (await response.json().catch(() => null)) as Payload | null;
-    if (!response.ok) {
-      if (
-        response.status === 403 &&
-        /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/i.test(config.url)
-      )
-        throw new Error(
-          "Ollama 拒绝了浏览器扩展请求（HTTP 403）。请设置环境变量 OLLAMA_ORIGINS=* 后重启 Ollama。",
-        );
-      const reason = typeof payload?.error === "string" ? payload.error : payload?.error?.message;
-      throw new Error(`语音识别接口错误：${reason || `HTTP ${response.status}`}`);
-    }
-    const content = ollama ? payload?.message?.content : payload?.choices?.[0]?.message?.content;
-    if (content === undefined)
-      throw new Error("服务已响应，但返回格式不符合预期（缺少 message 或 choices 字段）。");
-    return { ...asrText(joined(content)), cues: [] };
-  }
-  const send = (param: string, vals: string[]) => {
-    const form = new FormData();
-    form.set("model", config.model);
-    form.set("file", wav(batch.pcm), "audio.wav");
-    form.set("response_format", "verbose_json");
-    vals.forEach((v) => form.append(param, v));
-    if (prompt) form.set("prompt", prompt);
-    return fetch(config.url, {
-      method: "POST",
-      body: form,
-      signal,
-      headers: config.key ? { Authorization: `Bearer ${config.key}` } : undefined,
-    });
-  };
-  let response = await send("timestamp_granularities[]", ["segment", "word"]);
-  if (!response.ok && [400, 422, 500].includes(response.status)) {
-    response = await send("timestamp_granularities", ["segment", "word"]);
-    if (!response.ok) response = await send("timestamp_granularities", ["segment"]);
-  }
-  if (!response.ok)
-    throw new Error(
-      `ASR 请求失败：HTTP ${response.status} ${String(await response.text()).slice(0, 300)}`,
-    );
-  const data = (await response.json()) as Payload;
-  const language = data.language || "";
-  if (data.words?.length)
-    return { text: cleanAsrText(data.text || ""), language, cues: readable(data.words, offset) };
-  const cues = data.segments
-    ?.map(({ start, end, text }) => ({
-      start: offset + start,
-      end: offset + end,
-      text: cleanAsrText(text),
-      review: "句级时间戳未完成字词对齐，需校对。",
-    }))
-    .filter((item) => item.text);
-  return { text: cleanAsrText(data.text || ""), language, cues: cues?.length ? cues : [] };
+export function clipCues(cues: Segment[], batch: { start: number; end: number }): Segment[] {
+  const limit = (value: number | undefined, fallback: number) =>
+    Math.max(batch.start, Math.min(batch.end, round(value ?? fallback)));
+  return cues.map((cue) => ({
+    ...cue,
+    start: limit(cue.start, batch.start),
+    end: limit(cue.end, cue.start ?? batch.end),
+  }));
 }

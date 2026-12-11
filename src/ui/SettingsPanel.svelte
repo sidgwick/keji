@@ -1,7 +1,7 @@
 <script lang="ts">
   import { browser } from "wxt/browser";
   import { icon } from "./icons";
-  import type { Settings } from "../lib/types";
+  import type { MediaStats, Settings } from "../lib/types";
 
   type Group = "model" | "asr" | "storage" | "study";
   type Theme = "auto" | "light" | "dark";
@@ -12,43 +12,41 @@
   export let busy = false;
   export let theme: Theme = "auto";
   export let authorizedOrigins: string[] = [];
-  export let mediaStats: {
-    total: number;
-    audio: number;
-    video: number;
-    clip: number;
-    combined: number;
-  };
+  // 无效地址返回 ""，交给保存/测试时的完整校验报错
+  const urlOrigin = (u: string) => URL.parse(u)?.origin ?? "";
+  // prettier-ignore
+  $: serviceOrigins = [["模型", settings.model.url], ["转写", settings.asr.url], ["WebDAV", settings.webdav.url]] as [string, string][];
+  // prettier-ignore
+  const originGroup = (o: string) =>
+    serviceOrigins.find(([, u]) => urlOrigin(u) && o.startsWith(urlOrigin(u)))?.[0] ?? "其他";
+  // prettier-ignore
+  $: syncStatusText = `${lastSyncAt ? `上次成功同步：${new Date(lastSyncAt).toLocaleString("zh-CN")}` : "尚未成功同步过"}${syncConflicts.length ? ` · ${syncConflicts.length} 项冲突快照待处理（见下方恢复面板）` : ""}`;
+  // prettier-ignore
+  $: dangerSummary = `共 ${localCounts.courses} 门课 · ${localCounts.notes} 篇笔记 · ${localCounts.transcripts} 份文字稿 · ${localCounts.cards} 张闪卡 · 媒体缓存 ${formatBytes(mediaStats.total)}（${mediaEpisodeCount} 个分集）`;
+  // prettier-ignore
+  $: dangerHint = `以下操作不可撤销。清理媒体缓存不影响文字稿、笔记与图片；一键清理会清空全部学习内容${settings.webdav.url ? "，且下次同步会把清空推送到远程" : ""}。操作前建议先导出完整备份。`;
+  export let mediaStats: MediaStats;
   export let mediaEpisodeCount = 0;
   export let mediaAssetCount = 0;
+  export let localCounts: { courses: number; notes: number; cards: number; transcripts: number };
   export let formatBytes: (bytes: number) => string;
   export let onApplyTheme: (next: Theme) => void;
   export let onSave: () => void;
   export let onTestModel: () => void;
   export let onTestAsr: () => void;
   export let onTestWebdav: () => void;
+  export let onSyncNow: (dir: "both" | "pull" | "upload") => void;
   export let onExportBackup: () => void;
   export let onImportBackup: (file?: File) => void;
   export let onClearMediaCache: () => void;
+  export let onClearLocalData: () => void;
+  export let onRestoreLatestRevision: () => void;
+  export let syncConflicts: { id: string; baseline?: string; updatedAt: number }[] = [];
+  export let recoveryPoints: typeof syncConflicts = [];
+  export let lastSyncAt = 0;
+  export let onRestoreSnapshot: (snapshot: string) => void;
+  export let downloadFile: (name: string, body: string, type: string) => void;
   export let onClearMessage: () => void;
-
-  const modelPresets = [
-    ["DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"],
-    ["OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"],
-    ["硅基流动", "https://api.siliconflow.cn/v1", "Qwen/Qwen2.5-72B-Instruct"],
-    ["通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"],
-    ["Ollama 本地", "http://127.0.0.1:11434/v1", "qwen3:8b"],
-  ] as const;
-
-  const asrPresets = [
-    ["Ollama (Qwen3-ASR)", "http://127.0.0.1:11434/api/chat", "qwen3-asr"],
-    ["OpenAI Whisper", "https://api.openai.com/v1/audio/transcriptions", "whisper-1"],
-    [
-      "硅基流动 ASR",
-      "https://api.siliconflow.cn/v1/audio/transcriptions",
-      "FunAudioLLM/SenseVoiceSmall",
-    ],
-  ] as const;
 
   const navItems: readonly [Group, string][] = [
     ["model", "01 模型与生成"],
@@ -58,30 +56,29 @@
   ];
 
   let reveal: Record<string, boolean> = {};
+  let syncDir: "both" | "pull" | "upload" = "both";
+  let restoreTarget = "";
+  $: restoreables = [
+    ...syncConflicts.map((s) => ({ ...s, kind: "同步冲突" })),
+    ...recoveryPoints.map((s) => ({ ...s, kind: "恢复点" })),
+  ];
+  $: snap = restoreables.find((r) => r.id === restoreTarget)?.baseline;
 
   function selectGroup(next: Group) {
     onClearMessage();
     group = next;
   }
-
-  function applyPreset(target: "model" | "asr", url: string, model: string) {
-    settings[target].url = url;
-    settings[target].model = model;
-  }
 </script>
 
-{#snippet presetBar(
-  presets: readonly (readonly [string, string, string])[],
-  target: "model" | "asr",
-)}
-  <div class="toolbar">
-    <span class="hint">快速预设：</span>
-    {#each presets as [name, url, model]}
-      <button type="button" class="open-tab-chip" onclick={() => applyPreset(target, url, model)}>
-        {name}
-      </button>
-    {/each}
-  </div>
+{#snippet eyeBtn(field: "model" | "asr" | "webdav", label: string)}
+  <button
+    type="button"
+    class="icon-btn"
+    aria-label={label}
+    onclick={() => (reveal[field] = !reveal[field])}
+  >
+    {@html icon("eye", 14)}
+  </button>
 {/snippet}
 
 <div class="settings-layout">
@@ -101,7 +98,17 @@
         <p class="hint">配置 OpenAI 兼容模型接口、模型能力和分段生成参数。</p>
       </div>
       <div class="panel fields">
-        {@render presetBar(modelPresets, "model")}
+        <label for="model-provider">
+          接口协议
+          <select id="model-provider" name="model-provider" bind:value={settings.model.provider}>
+            {#each [["openai", "OpenAI 兼容（/chat/completions）"], ["ollama", "Ollama 原生（/api/chat）"]] as [v, l]}
+              <option value={v}>{l}</option>
+            {/each}
+          </select>
+          <small class="hint">
+            决定请求格式，不由地址推断。Ollama 原生协议会传递上下文长度；OpenAI 兼容协议没有该字段。
+          </small>
+        </label>
         <label for="model-url">
           API 地址
           <input
@@ -111,7 +118,10 @@
             placeholder="https://…/v1/chat/completions"
             bind:value={settings.model.url}
           />
-          <small class="hint">可填写 /v1 基础地址，请求时自动补全 /chat/completions。</small>
+          <small class="hint">
+            OpenAI 兼容协议可填基础地址，请求时自动补 /chat/completions；Ollama 原生协议请填完整的
+            /api/chat。
+          </small>
         </label>
         <label for="model-name">
           模型名称
@@ -135,14 +145,7 @@
               type={reveal.model ? "text" : "password"}
               bind:value={settings.model.key}
             />
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label="显示或隐藏 API Key"
-              onclick={() => (reveal.model = !reveal.model)}
-            >
-              {@html icon("eye", 14)}
-            </button>
+            {@render eyeBtn("model", "显示或隐藏 API Key")}
           </div>
           <small class="hint">仅保存在本机浏览器中，只在请求时发送给你配置的 API 服务。</small>
         </label>
@@ -176,7 +179,7 @@
                 name="model-ctx"
                 type="number"
                 min="4096"
-                step="1024"
+                step="1"
                 bind:value={settings.model.contextTokens}
               />
             </label>
@@ -197,7 +200,7 @@
         </details>
         <div class="actions">
           <button class="secondary btn-sm" disabled={busy} onclick={onTestModel}>
-            测试模型连接
+            测试连接与媒体能力
           </button>
         </div>
       </div>
@@ -209,7 +212,15 @@
         </p>
       </div>
       <div class="panel fields">
-        {@render presetBar(asrPresets, "asr")}
+        <label for="asr-provider">
+          转写协议
+          <select id="asr-provider" name="asr-provider" bind:value={settings.asr.provider}>
+            {#each [["whisper", "Whisper 转写（/audio/transcriptions）"], ["openai", "音频对话（/chat/completions）"], ["ollama", "Ollama 原生（/api/chat）"]] as [v, l]}
+              <option value={v}>{l}</option>
+            {/each}
+          </select>
+          <small class="hint">决定请求格式，不由地址推断。请让地址路径与所选协议一致。</small>
+        </label>
         <label for="asr-url">
           转写服务地址
           <input
@@ -219,9 +230,7 @@
             placeholder="https://…/v1/audio/transcriptions"
             bind:value={settings.asr.url}
           />
-          <small class="hint">
-            支持 /v1/audio/transcriptions、音频 /v1/chat/completions 和 Ollama /api/chat。
-          </small>
+          <small class="hint">按所选协议填写完整路径，系统不再从地址猜测协议。</small>
         </label>
         <label for="asr-model">
           识别模型
@@ -247,14 +256,7 @@
               type={reveal.asr ? "text" : "password"}
               bind:value={settings.asr.key}
             />
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label="显示或隐藏 API Key"
-              onclick={() => (reveal.asr = !reveal.asr)}
-            >
-              {@html icon("eye", 14)}
-            </button>
+            {@render eyeBtn("asr", "显示或隐藏 API Key")}
           </div>
           <small class="hint">可选；仅发送给你配置的转写服务。</small>
         </label>
@@ -267,32 +269,13 @@
     {:else if group === "storage"}
       <div>
         <h2>同步与备份</h2>
-        <p class="hint">管理本机完整备份、WebDAV 云同步与媒体缓存。</p>
-      </div>
-      <div class="panel fields">
-        <h3>本机完整备份</h3>
-        <p class="hint" style="margin:0">
-          导出包含笔记、闪卡、自测、对话与批注的
-          JSON；导入时按更新时间合并较新记录，并在导入前保存恢复点。
-        </p>
-        <div class="toolbar">
-          <button class="secondary btn-sm" disabled={busy} onclick={onExportBackup}>
-            导出备份 (.json)
-          </button>
-          <label class="file btn-sm">
-            导入备份
-            <input
-              id="settings-import"
-              name="settings-import"
-              type="file"
-              accept=".json,application/json"
-              onchange={(e) => onImportBackup(e.currentTarget.files?.[0])}
-            />
-          </label>
-        </div>
+        <p class="hint">管理本机备份与恢复、WebDAV 云同步与媒体缓存。</p>
       </div>
       <div class="panel fields">
         <h3>WebDAV 同步</h3>
+        {#if settings.webdav.url}
+          <p class="hint" style="margin:0">{syncStatusText}</p>
+        {/if}
         <label for="webdav-url">
           WebDAV 备份地址（可选）
           <input id="webdav-url" name="webdav-url" type="url" bind:value={settings.webdav.url} />
@@ -310,14 +293,7 @@
               type={reveal.webdav ? "text" : "password"}
               bind:value={settings.webdav.password}
             />
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label="显示或隐藏密码"
-              onclick={() => (reveal.webdav = !reveal.webdav)}
-            >
-              {@html icon("eye", 14)}
-            </button>
+            {@render eyeBtn("webdav", "显示或隐藏密码")}
           </div>
         </label>
         <label class="check" for="webdav-auto">
@@ -331,29 +307,99 @@
         </label>
         <div class="actions">
           <button class="secondary btn-sm" disabled={busy} onclick={onTestWebdav}>
-            测试 WebDAV 连接
+            测试连接
           </button>
+          {#if settings.webdav.url}
+            <select aria-label="同步方向" style="width:auto" bind:value={syncDir} disabled={busy}>
+              <option value="both">双向同步</option>
+              <option value="upload">上传到远程</option>
+              <option value="pull">从远程拉取合并</option>
+            </select>
+            <button class="secondary btn-sm" disabled={busy} onclick={() => onSyncNow(syncDir)}>
+              立即同步
+            </button>
+          {/if}
         </div>
       </div>
       <div class="panel fields">
-        <h3>媒体缓存</h3>
-        <strong>总计 {formatBytes(mediaStats.total)}</strong>
-        <div class="toolbar hint">
-          <span>采样画面 {formatBytes(mediaStats.video)}</span>
-          <span>视频片段 {formatBytes(mediaStats.clip)}</span>
-          <span>音画合成 {formatBytes(mediaStats.combined)}</span>
-          <span>音轨 {formatBytes(mediaStats.audio)}</span>
-        </div>
+        <h3>本机完整备份与恢复</h3>
         <p class="hint" style="margin:0">
-          已缓存 {mediaEpisodeCount} 个分集；不会影响文字稿、笔记与图片。
+          导出笔记、闪卡、自测、对话、批注与图片为 JSON；导入按更新时间合并，并先存恢复点。
         </p>
+        <div class="toolbar">
+          <button class="secondary btn-sm" disabled={busy} onclick={onExportBackup}>
+            导出备份 (.json)
+          </button>
+          <label class="file btn-sm">
+            导入备份
+            <input
+              id="settings-import"
+              name="settings-import"
+              type="file"
+              accept=".json,application/json"
+              onchange={(e) => {
+                onImportBackup(e.currentTarget.files?.[0]);
+                e.currentTarget.value = "";
+              }}
+            />
+          </label>
+        </div>
+      </div>
+      <div class="panel fields">
+        <h3>恢复与回滚</h3>
+        <div class="toolbar">
+          <button class="secondary btn-sm" disabled={busy} onclick={onRestoreLatestRevision}>
+            恢复最近被覆盖的笔记
+          </button>
+        </div>
+        {#if restoreables.length}
+          <div class="toolbar">
+            <select
+              aria-label="恢复点与同步冲突"
+              bind:value={restoreTarget}
+              style="flex:1;min-width:0"
+            >
+              <option value="">回滚到快照…</option>
+              {#each restoreables as { id, kind, baseline, updatedAt } (id)}
+                <option value={id} disabled={!baseline}>
+                  {kind} · {new Date(updatedAt).toLocaleString("zh-CN")}
+                </option>
+              {/each}
+            </select>
+            <button
+              class="secondary btn-sm"
+              disabled={busy || !snap}
+              title={!snap ? "先在左侧选择一个恢复点或冲突快照" : undefined}
+              onclick={() => onRestoreSnapshot(snap!)}
+            >
+              恢复
+            </button>
+            <button
+              class="secondary btn-sm"
+              disabled={!snap}
+              title={!snap ? "先选择一个快照" : undefined}
+              onclick={() => downloadFile("快照.json", snap!, "application/json;charset=utf-8")}
+            >
+              下载
+            </button>
+          </div>
+        {/if}
+      </div>
+      <div class="panel fields danger-zone">
+        <h3>危险操作</h3>
+        <strong>{dangerSummary}</strong>
+        <p class="hint" style="margin:0">{dangerHint}</p>
         <div class="actions">
           <button
             class="secondary btn-sm"
             disabled={busy || !mediaAssetCount}
+            title={!mediaAssetCount ? "当前没有媒体缓存" : undefined}
             onclick={onClearMediaCache}
           >
             清理全部媒体缓存
+          </button>
+          <button class="danger-btn btn-sm" disabled={busy} onclick={onClearLocalData}>
+            一键清理本机内容
           </button>
         </div>
       </div>
@@ -364,11 +410,17 @@
         </p>
         <div class="origin-list">
           {#each authorizedOrigins as origin}
-            <code class="origin-chip">{origin}</code>
+            <code class="origin-chip">{originGroup(origin)} · {origin}</code>
           {:else}
             <small class="hint">暂未授权第三方服务域名；保存或测试配置时将请求对应权限。</small>
           {/each}
         </div>
+        {#each serviceOrigins as [label, url]}
+          {@const o = urlOrigin(url ?? "")}
+          {#if o && !authorizedOrigins.some((a) => a.startsWith(o))}
+            <small class="hint">{label}服务域名未授权：保存或测试该配置时会请求权限。</small>
+          {/if}
+        {/each}
       </details>
     {:else}
       <div>
@@ -424,6 +476,11 @@
             bind:checked={settings.study.activeRecall}
           />
           默认先写回忆要点再翻面
+        </label>
+        <label class="check" for="study-notify">
+          <!-- prettier-ignore -->
+          <input id="study-notify" name="study-notify" type="checkbox" bind:checked={settings.study.dailyNotify} />
+          每日到期提醒（有到期卡时每天最多一条系统通知）
         </label>
       </div>
       <div class="panel fields">

@@ -1,12 +1,15 @@
 import { DefaultScheduler, type DefaultSchedulerCard } from "ts-fsrs";
 import { z } from "zod";
 import { db } from "./db";
-import { chat, transcriptChunks } from "./model";
+import { chat } from "./llm";
+import { transcriptChunks } from "./markdown";
 import { clock, parseClock } from "./subtitles";
 import type { Episode, ModelConfig, Note, Quiz, StudyCard, Transcript } from "./types";
 
 const DAY_MS = 86_400_000;
-const FIRST_CAP: Partial<Record<1 | 2 | 3 | 4, number>> = { 2: 3, 3: 7, 4: 14 };
+type Grade = 1 | 2 | 3 | 4;
+const GRADES = [1, 2, 3, 4] as const;
+const FIRST_CAP: Partial<Record<Grade, number>> = { 2: 3, 3: 7, 4: 14 };
 const questionSchema = z.object({
   prompt: z.string().min(3),
   options: z.tuple([z.string(), z.string(), z.string(), z.string()]),
@@ -20,6 +23,7 @@ const cardSchema = z.object({
   start: z.number().nonnegative().optional(),
 });
 const cleanCell = (v: string) => v.replace(/[\t\r\n]+/g, " ").trim();
+const norm = (s: string) => s.replace(/[\s\p{P}]+/gu, "").toLowerCase();
 
 export function cardsTsv(cards: StudyCard[], episodes?: Episode[]): string {
   const epMap = episodes?.length ? new Map(episodes.map((e) => [e.id, e])) : null;
@@ -105,11 +109,10 @@ async function generateItems<T>(
   duration?: number,
 ): Promise<T[]> {
   const maxChunk = Math.min(12000, config.contextTokens);
-  const chunks = transcript?.segments.length
-    ? transcriptChunks(transcript, maxChunk)
-    : note?.markdown.trim()
-      ? chunkMarkdown(note.markdown, maxChunk)
-      : [];
+  // 已完成的笔记经过校对与提炼，优先作为出题/出卡的事实源；ASR 原文只做兜底
+  // prettier-ignore
+  const chunks = note?.markdown.trim() ? chunkMarkdown(note.markdown, maxChunk)
+    : transcript?.segments.length ? transcriptChunks(transcript, maxChunk) : [];
   if (!chunks.length) throw new Error("请先准备文字稿或完成课程笔记。");
   const totalChars = chunks.reduce((s, item) => s + item.length, 0) || 1;
   const headings = (note?.markdown.match(/^#{2,3}\s+.+$/gm) || []).slice(0, 30).join("\n");
@@ -143,11 +146,16 @@ async function generateItems<T>(
     items = z.array(schema).min(minItems).parse(parseArray(merged).map(normalizeItem));
   }
   const seen = new Set<string>();
+  // 元问题不考知识点；___ 前后无可定位区分词的模糊空无法作答：都丢弃
+  const META = /本节课|本讲|这节课|第几讲|第几章|主要讲什么|什么位置|课程安排/;
+  // prettier-ignore
+  const vagueBlank = (s: string) => s.includes("___") &&
+    norm(s.replace(/_{3,}/g, "").replace(/是什么|什么是|的作用|指的是|请问|下列|关于|填空/g, "")).length < 4;
+  // prettier-ignore
   const unique = items.filter((item) => {
-    const k = keyOf(item)
-      .replace(/[\s\p{P}]+/gu, "")
-      .toLowerCase();
-    return !!k && !seen.has(k) && !!seen.add(k);
+    const k = norm(keyOf(item));
+    const t = keyOf(item);
+    return !!k && !META.test(t) && !vagueBlank(t) && !seen.has(k) && !!seen.add(k);
   });
   return z
     .array(schema)
@@ -177,6 +185,14 @@ export async function generateQuiz(
     note,
     duration,
   );
+  // 答案位置均衡：多数模型偏爱固定选项位，按出现次数最少的位置轮转重排
+  const answerCount = [0, 0, 0, 0];
+  for (const q of questions) {
+    const t = answerCount.indexOf(Math.min(...answerCount));
+    [q.options[q.answer], q.options[t]] = [q.options[t]!, q.options[q.answer]!];
+    q.answer = t;
+    answerCount[t]! += 1;
+  }
   const quiz: Quiz = {
     id: crypto.randomUUID(),
     episodeId,
@@ -196,6 +212,30 @@ export async function generateQuiz(
 export const isNoteComplete = (n: Note) =>
   !n.deleted && n.state === "done" && n.markdown.trim().length > 0;
 
+// 复习时按卡片时间点回查笔记小节：取该时间点前最近一个小节，给 2–3 段上下文
+export function noteContext(notes: Note[], episodeId: string, start?: number) {
+  const mine = notes.filter((n) => n.episodeId === episodeId && isNoteComplete(n));
+  const note = mine.find((n) => n.kind === "detailed") || mine[0];
+  if (!note || start === undefined) return undefined;
+  // 小节正文按标题切分；时间戳常在正文而非标题，两处都参与定位
+  const parts = note.markdown.split(/^(?=#{2,3}\s)/m);
+  // prettier-ignore
+  const stamps = (s: string) => [...s.matchAll(/\[\d+(?::\d{2}){1,2}\]/g)].map((m) => parseClock(m[0])!);
+  let section: string | undefined;
+  for (const p of parts) {
+    const times = stamps(p);
+    if (times.length && Math.min(...times) <= start) section = p;
+    else if (times.length) break;
+  }
+  if (!section) return undefined;
+  // prettier-ignore
+  const body = section.split(/\n{2,}/).slice(1, 4).join("\n\n")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "").trim().slice(0, 400);
+  // prettier-ignore
+  const heading = section.split("\n")[0]!.replace(/^#+\s+/, "").trim();
+  return body ? { heading, body } : undefined;
+}
+
 export function isStableCard(card: StudyCard): boolean {
   const s = (card.state || {}) as { stability?: number; scheduledDays?: number };
   return (s.stability ?? 0) >= 21 || (s.scheduledDays ?? 0) >= 21;
@@ -209,17 +249,38 @@ export function quizSummary(quiz: Quiz | undefined) {
   return { answered, total: quiz.questions.length, correct };
 }
 
-export function isEpisodeMastered(epId: string, notes: Note[], quizzes: Quiz[]): boolean {
-  if (notes.some((n) => !n.deleted && n.episodeId === epId && n.mark === "mastered")) return true;
-  const summary = quizSummary(quizzes.find((q) => q.episodeId === epId));
-  return !!summary && summary.answered === summary.total && summary.correct / summary.total >= 0.8;
-}
+export const groupByEpisode = <T extends { episodeId: string }>(list: T[]) => {
+  const map = new Map<string, T[]>();
+  for (const item of list) {
+    const bucket = map.get(item.episodeId);
+    if (bucket) bucket.push(item);
+    else map.set(item.episodeId, [item]);
+  }
+  return map;
+};
+
+// prettier-ignore
+export function isMasteredBy(epNotes: Note[], quiz: Quiz | undefined, epCards: StudyCard[] = []): boolean {
+  if (epNotes.some((n) => !n.deleted && n.mark === "mastered")) return true;
+  const summary = quizSummary(quiz);
+  if (!summary || summary.answered !== summary.total || summary.correct / summary.total < 0.8)
+    return false;
+  // 首测达标只是候选：还需延迟证据（任意卡隔日复习成功），防止当场流畅错觉
+  // prettier-ignore
+  return epCards.some((c) => {
+    const s = (c.state || {}) as { reps?: number; lastReviewAt?: string | number | Date };
+    return !c.deleted && (s.reps ?? 0) >= 2 && !!s.lastReviewAt &&
+      new Date(s.lastReviewAt).getTime() - (c.createdAt ?? 0) >= DAY_MS;
+  });
+};
+
+type Scheduler = Awaited<ReturnType<typeof getScheduler>>;
 
 const getScheduler = (retention = 0.9) =>
   DefaultScheduler({ desiredRetention: retention, enableFuzz: true });
 
 function buildCard(
-  scheduler: Awaited<ReturnType<typeof DefaultScheduler>>,
+  scheduler: Scheduler,
   episodeId: string,
   now: Date,
   front: string,
@@ -271,15 +332,30 @@ export async function generateCards(
     buildCard(scheduler, episodeId, now, item.front, item.back, item.start),
   );
   signal.throwIfAborted();
-  await db.transaction("rw", db.cards, async () => {
-    const removed = append
-      ? []
-      : (await db.cards.where("episodeId").equals(episodeId).toArray())
-          .filter((c) => !c.deleted)
-          .map((c) => ({ ...c, deleted: true }));
-    await db.cards.bulkPut([...removed, ...records]);
+  return db.transaction("rw", db.cards, async () => {
+    // prettier-ignore
+    const all = await db.cards.where("episodeId").equals(episodeId).toArray();
+    const existing = all.filter((c) => !c.deleted);
+    // 追加模式跨批去重：同一事实不再重复建卡
+    const known = new Set(existing.map((c) => norm(c.front)));
+    const fresh = append ? records.filter((c) => !known.has(norm(c.front))) : records;
+    const removed = append ? [] : existing.map((c) => ({ ...c, deleted: true }));
+    await db.cards.bulkPut([...removed, ...fresh]);
+    return fresh;
   });
-  return records;
+}
+
+// 重置记忆进度：保留卡面内容，按新卡重新排期；历史评分记录一并清除
+export async function resetCard(cardId: string, retention = 0.9): Promise<void> {
+  const now = new Date();
+  await db.transaction("rw", db.cards, db.reviews, async () => {
+    const card = await db.cards.get(cardId);
+    if (!card) throw new Error("闪卡不存在。");
+    const state = (await getScheduler(retention)).newCard({ now });
+    // prettier-ignore
+    await db.cards.put({ ...card, state, dueAt: now.getTime(), suspended: false });
+    await db.reviews.where("cardId").equals(cardId).delete();
+  });
 }
 
 export async function createCard(
@@ -303,9 +379,6 @@ export async function createCard(
   return card;
 }
 
-export const answerQuestion = (quizId: string, questionId: string, choice: number) =>
-  submitQuizAnswers(quizId, { [questionId]: choice });
-
 export async function submitQuizAnswers(
   quizId: string,
   choices: Record<string, number>,
@@ -327,17 +400,25 @@ export async function submitQuizAnswers(
 
 export async function scheduleNext(
   card: StudyCard,
-  grade: 1 | 2 | 3 | 4,
+  grade: Grade,
   retention = 0.9,
   now = new Date(),
 ): Promise<DefaultSchedulerCard> {
+  return nextCard(await getScheduler(retention), card, grade, now);
+}
+
+function nextCard(
+  scheduler: Scheduler,
+  card: StudyCard,
+  grade: Grade,
+  now: Date,
+): DefaultSchedulerCard {
   const s = card.state as DefaultSchedulerCard;
   const prev: DefaultSchedulerCard = {
     ...s,
     dueAt: new Date(s.dueAt as unknown as string),
     lastReviewAt: s.lastReviewAt ? new Date(s.lastReviewAt as unknown as string) : null,
   };
-  const scheduler = await getScheduler(retention);
   const next = { ...scheduler.review({ card: prev, grade, now }).card };
   const cap = prev.reps === 0 ? FIRST_CAP[grade] : undefined;
   if (cap && (next.dueAt.getTime() - now.getTime() > cap * DAY_MS || next.scheduledDays > cap)) {
@@ -371,20 +452,21 @@ const formatInterval = (ms: number) =>
 export async function previewIntervals(
   card: StudyCard,
   retention = 0.9,
-): Promise<Record<1 | 2 | 3 | 4, string>> {
+): Promise<Record<Grade, string>> {
+  const scheduler = await getScheduler(retention);
   const now = new Date();
   const entries = await Promise.all(
-    ([1, 2, 3, 4] as const).map(async (g) => [
+    GRADES.map(async (g) => [
       g,
-      formatInterval((await scheduleNext(card, g, retention, now)).dueAt.getTime() - now.getTime()),
+      formatInterval(nextCard(scheduler, card, g, now).dueAt.getTime() - now.getTime()),
     ]),
   );
-  return Object.fromEntries(entries) as Record<1 | 2 | 3 | 4, string>;
+  return Object.fromEntries(entries) as Record<Grade, string>;
 }
 
 export async function reviewCard(
   cardId: string,
-  rating: 1 | 2 | 3 | 4,
+  rating: Grade,
   retention = 0.9,
 ): Promise<StudyCard> {
   return db.transaction("rw", db.cards, db.reviews, async () => {

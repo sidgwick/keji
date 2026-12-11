@@ -1,152 +1,12 @@
 import katex from "katex";
-import type { ModelConfig, NoteKind, Transcript } from "./types";
-import { clock, inlineStamp, parseClock } from "./subtitles";
-
-export type Content =
-  | string
-  | (
-      | { type: "text"; text: string }
-      | { type: "image_url"; image_url: { url: string } }
-      | { type: "video_url"; video_url: { url: string; fps: number } }
-    )[];
-export type ChatTurn = { role: "user" | "assistant"; content: Content };
-type Chunk = {
-  error?: { message?: string };
-  choices?: {
-    finish_reason?: string | null;
-    delta?: { content?: unknown };
-    message?: { content?: unknown };
-  }[];
-};
-
-const textOf = (v: unknown): string =>
-  typeof v === "string"
-    ? v
-    : Array.isArray(v)
-      ? v.map((i) => (i?.type === "text" && typeof i.text === "string" ? i.text : "")).join("")
-      : "";
-const stripThink = (s: string, streaming = false) =>
-  s
-    .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .replace(streaming ? /<think>[\s\S]*$/i : /$^/, "")
-    .trim();
-
-function parseLines(lines: string[], state: { out: string; finish: string }) {
-  for (const line of lines) {
-    const s = line.trim();
-    if (!s.startsWith("data:")) continue;
-    const body = s.slice(5).trim();
-    if (!body || body === "[DONE]") continue;
-    let chunk: Chunk;
-    try {
-      chunk = JSON.parse(body) as Chunk;
-    } catch {
-      continue;
-    }
-    if (chunk.error?.message) throw new Error(chunk.error.message);
-    const ch = chunk.choices?.[0];
-    if (ch?.finish_reason) state.finish = ch.finish_reason;
-    state.out += textOf(ch?.delta?.content ?? ch?.message?.content);
-  }
-}
-
-function parseReply(raw: string, isStream: boolean): { text: string; finish: string } {
-  const state = { out: "", finish: "" };
-  if (isStream || /^\s*data:\s*/m.test(raw)) parseLines(raw.split(/\r?\n/), state);
-  else {
-    const json = JSON.parse(raw) as Chunk;
-    if (json.error?.message) throw new Error(json.error.message);
-    const ch = json.choices?.[0];
-    if (ch?.finish_reason) state.finish = ch.finish_reason;
-    state.out = textOf(ch?.message?.content ?? ch?.delta?.content);
-  }
-  return { text: stripThink(state.out), finish: state.finish };
-}
-
-export async function chat(
-  config: ModelConfig,
-  system: string,
-  user: Content | ChatTurn[],
-  signal: AbortSignal,
-  onToken?: (text: string) => void,
-): Promise<string> {
-  if (!config.url || !config.model) throw new Error("请先配置生成模型地址和模型 ID。");
-  const url = new URL(config.url);
-  if (!url.pathname.endsWith("/chat/completions"))
-    url.pathname = `${url.pathname.replace(/\/$/, "")}/chat/completions`;
-  const turns: ChatTurn[] =
-    Array.isArray(user) && user.length > 0 && "role" in user[0]!
-      ? (user as ChatTurn[])
-      : [{ role: "user", content: user as Content }];
-  const messages = [...(system ? [{ role: "system" as const, content: system }] : []), ...turns];
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const response = await fetch(url, {
-      method: "POST",
-      signal,
-      headers: {
-        "Content-Type": "application/json",
-        ...(config.key ? { Authorization: `Bearer ${config.key}` } : {}),
-      },
-      body: JSON.stringify({
-        model: config.model,
-        stream: true,
-        temperature: config.temperature,
-        messages,
-      }),
-    });
-    if (!response.ok)
-      throw new Error(
-        `模型请求失败：HTTP ${response.status} ${String(await response.text()).slice(0, 300)}${config.key ? "" : "：未读到 API Key，请到设置页重新保存。"}`,
-      );
-    const isSse = (response.headers.get("content-type") || "").includes("text/event-stream");
-    let text = "";
-    let finish = "";
-    if ((isSse || onToken) && response.body) {
-      const reader = response.body.getReader();
-      const dec = new TextDecoder();
-      const st = { out: "", finish: "" };
-      let raw = "";
-      let buf = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const part = dec.decode(value, { stream: true });
-        raw += part;
-        buf += part;
-        if (isSse || /^\s*data:\s*/m.test(buf)) {
-          const lines = buf.split(/\r?\n/);
-          buf = lines.pop() || "";
-          parseLines(lines, st);
-          if (onToken) {
-            const vis = stripThink(st.out, true);
-            if (vis) onToken(vis);
-          }
-        }
-      }
-      buf += dec.decode();
-      if (isSse || /^\s*data:\s*/m.test(raw)) {
-        if (buf.trim()) parseLines([buf], st);
-        text = stripThink(st.out);
-        finish = st.finish;
-      } else {
-        ({ text, finish } = parseReply(raw, false));
-        if (onToken && text) onToken(text);
-      }
-    } else ({ text, finish } = parseReply(await response.text(), isSse));
-    if (text) return text;
-    if (attempt === 0 && !signal.aborted) continue;
-    throw new Error(
-      finish === "length" ? "模型输出达到长度上限，未返回正文。" : "模型没有返回文本。",
-    );
-  }
-  throw new Error("模型没有返回文本。");
-}
+import type { NoteKind, Transcript } from "./types";
+import { clock, parseClock, stamped } from "./subtitles";
 
 export function transcriptChunks(transcript: Transcript, maxChars: number): string[] {
   const chunks: string[] = [];
   let current = "";
   for (const segment of transcript.segments) {
-    const line = `${segment.start === undefined ? "" : `${inlineStamp(segment.start)} `}${segment.text.trim()}\n`;
+    const line = `${stamped(segment.start, segment.text.trim())}\n`;
     if (current.length + line.length > maxChars && current) {
       chunks.push(current);
       current = "";
@@ -195,6 +55,39 @@ export function preprocessMarkdown(text: string, assetUrls?: Record<string, stri
         );
     })
     .join("");
+}
+
+// 笔记超限硬校验：整合后仍超小节/字数上限时截断，并显式提示（EDU 4 规则版）
+// [小节上限, 字数上限]；custom 不限
+// prettier-ignore
+const NOTE_LIMITS: Partial<Record<NoteKind, [number, number]>> = {
+  detailed: [8, 7500], summary: [5, 2500], steps: [6, 3500], timeline: [10, 1500],
+};
+export function enforceNoteLimits(markdown: string, kind: NoteKind) {
+  const limit = NOTE_LIMITS[kind];
+  if (!limit) return { markdown, truncated: false };
+  const starts = [...markdown.matchAll(/^##\s/gm)].map((m) => m.index!);
+  let out = markdown;
+  // prettier-ignore
+  if (starts.length > limit[0]) out = out.slice(0, starts[limit[0]]).trimEnd();
+  if (out.length > limit[1]) {
+    const para = out.lastIndexOf("\n\n", limit[1]);
+    out = out.slice(0, para > limit[1] * 0.6 ? para : limit[1]).trimEnd();
+  }
+  const cut = out !== markdown;
+  // prettier-ignore
+  const note = "\n\n> ⚠ 内容超出本版式篇幅上限，已截断；完整素材见文字稿，可分主题生成自定义笔记。";
+  return { markdown: cut ? out + note : out, truncated: cut };
+}
+
+// 代码/机器码 token 对齐检查（EDU 1 规则版）：笔记代码块中的长 token 若不在文字稿中，标黄提示核对
+export function markUnverifiedTokens(markdown: string, transcriptText: string): string {
+  if (!transcriptText.trim()) return markdown;
+  const hay = transcriptText.toLowerCase();
+  // prettier-ignore
+  return markdown.replace(/```[\s\S]*?```/g, (block) =>
+    block.replace(/\b(?:0x[0-9a-f]{4,}|[0-9a-f]{8,}|[A-Za-z][A-Za-z0-9_]{7,})\b/gi, (t) =>
+      hay.includes(t.toLowerCase()) ? t : `<mark class="tok-unverified">${t}</mark>`));
 }
 
 export type AnnoItem = { done: boolean; time?: number; text: string };
